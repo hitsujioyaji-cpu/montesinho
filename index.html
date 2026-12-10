@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Montesinho Village Walk</title>
+<meta name="claude:search" content="A 3D walk-through of the mountain village of Montesinho in north-east Portugal, built from LiDAR terrain and OpenStreetMap. Walk its lanes on foot or fly over the valley in a bird's-eye view. Granite and schist houses with slate roofs on satellite-textured hills; a virtual village tour, like a small explorable game map.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a calm guidebook to one granite village in the mountains, the 3D scene does the talking.
+   IDEA: a slate sign on a stone wall: slate on lime-washed granite, one chestnut-door accent.
+   PICTURE: the live village itself, full bleed; UI sits on it as small slate-edged plaques.
+   COLOUR and TYPE: granite wash #f3f1ec, slate #34414c, chestnut red #8f2f1c; Manrope.
+   LAYOUT: full-screen canvas, entry plaque centred, minimap bottom-left, sun + mode bottom-right. */
+:root{color-scheme:light dark;--wash:light-dark(#f3f1ec,#16191c);--ink:light-dark(#1f262c,#eef0f2);--cobalt:#34414c;--terra:#8f2f1c;--line:light-dark(#d6d2c8,#2e353c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;overflow:hidden;background:#cfd8df;font:16px/1.5 Manrope,system-ui,sans-serif;color:var(--ink)}
+canvas#view{position:fixed;inset:0;width:100%;height:100%;display:block}
+.plaque{background:var(--wash);border:1px solid var(--line);border-radius:14px;box-shadow:0 10px 40px rgba(10,20,40,.25)}
+.tile{height:12px;background:
+  repeating-linear-gradient(90deg,var(--cobalt) 0 26px,#5b6873 26px 28px,#2a333b 28px 46px,#5b6873 46px 48px);opacity:.9;border-radius:14px 14px 0 0}
+#intro{position:fixed;inset:0;display:grid;place-items:center;padding:16px;background:rgba(20,34,59,.28);z-index:5}
+#intro .plaque{width:min(520px,100%);overflow:hidden}
+#intro .body{padding:24px 28px 26px}
+h1{font-weight:800;font-size:clamp(30px,5vw,44px);line-height:1.05;margin:0 0 8px;text-wrap:balance;color:var(--cobalt)}
+:root[data-theme=dark] h1{color:#c9d3dc}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) h1{color:#c9d3dc}}
+p{margin:0 0 14px}
+.keys{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0 0 18px;font-size:15px}
+kbd{font:600 13px Manrope,sans-serif;border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 7px;background:light-dark(#fff,#1d2533)}
+.bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin:4px 0 6px}
+.bar i{display:block;height:100%;width:0;background:var(--terra);transition:width .2s}
+#status{font-size:14px;opacity:.8;margin-bottom:14px}
+button{font:700 16px Manrope,sans-serif;min-height:44px;padding:0 20px;border-radius:10px;border:0;background:var(--cobalt);color:#fff;cursor:pointer}
+button:disabled{opacity:.45;cursor:wait}
+button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--terra);outline-offset:2px}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.credit{font-size:13px;opacity:.7;margin:16px 0 0}
+.credit a{color:inherit}
+#hud{position:fixed;inset:auto 0 0 0;display:flex;justify-content:space-between;align-items:flex-end;padding:14px;gap:12px;pointer-events:none;z-index:3}
+#hud>*{pointer-events:auto}
+#mapbox{padding:8px;width:212px}
+#mini{display:block;width:196px;height:196px;border-radius:8px;cursor:crosshair}
+#mapbox small{display:block;font-size:13px;margin-top:6px;opacity:.75}
+#ctrl{padding:12px 14px;width:min(300px,60vw)}
+#ctrl label{display:flex;justify-content:space-between;font-size:14px;font-weight:600}
+#ctrl .goto{margin-top:8px;gap:6px;align-items:center}
+#ctrl .goto small{font-size:12px;opacity:.75;width:100%}
+#ctrl .goto button{padding:5px 9px;font-size:13px}
+input[type=range]{width:100%;accent-color:var(--terra);height:28px}
+#hint{position:fixed;top:14px;left:50%;transform:translateX(-50%);padding:8px 14px;font-size:14px;z-index:3;white-space:nowrap}
+#pad{display:none;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(2,52px);gap:6px;align-self:flex-end}
+#pad button{padding:0;min-height:52px;background:var(--wash);font-size:18px;touch-action:none;user-select:none}
+#pad [data-k=KeyW]{grid-column:2}#pad [data-k=KeyA]{grid-column:1;grid-row:2}#pad [data-k=KeyS]{grid-column:2;grid-row:2}#pad [data-k=KeyD]{grid-column:3;grid-row:2}
+@media (pointer:coarse){#pad{display:grid}}
+canvas#view{touch-action:none}
+#cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:rgba(255,255,255,.8);box-shadow:0 0 0 1px rgba(0,0,0,.35);z-index:2;display:none}
+@media (max-width:600px){#mapbox{width:140px}#mini{width:124px;height:124px}#hint{font-size:13px;white-space:normal;width:90vw;text-align:center}}
+@media (prefers-reduced-motion:reduce){.bar i{transition:none}}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1e2836">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<script>
+if ("serviceWorker" in navigator && window.top === window && location.protocol !== "file:")
+  addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch((e) => console.warn("offline copy off", e)));
+</script>
+</head>
+<body data-place="village">
+<canvas id="view"></canvas>
+<div id="cross"></div>
+
+<div id="intro">
+  <div class="plaque">
+    <div class="tile"></div>
+    <div class="body">
+      <h1>Aldeia de Montesinho</h1>
+      <p>Walk the lanes of a granite village at about 1,050 m in the Parque Natural de Montesinho, Trás-os-Montes, at real scale. Terrain and building heights come from 50 cm LiDAR; lanes from OpenStreetMap; ground and roof colours from 2023 satellite imagery. Walls and roofs are generated in the local style.</p>
+      <div class="keys">
+        <span><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></span><span>walk (or arrow keys)</span>
+        <span>Drag</span><span>look around (double-click to capture the mouse, <kbd>Esc</kbd> to release)</span>
+        <span><kbd>Shift</kbd></span><span>walk faster</span>
+        <span><kbd>M</kbd></span><span>bird's-eye view: drag to move over the village, scroll to zoom right out, right-drag (or <kbd>Ctrl</kbd>+drag) to turn; <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> fly, <kbd>Q</kbd> <kbd>E</kbd> turn, <kbd>R</kbd> <kbd>F</kbd> zoom; double-click a street to land there</span>
+      </div>
+      <div class="bar"><i id="prog"></i></div>
+      <div id="status">Loading the village…</div>
+      <div class="row">
+        <button id="enter" disabled>Enter the village</button>
+        <button id="aerial" class="ghost" disabled>Bird's-eye view</button>
+      </div>
+      <p class="credit">Data: Direção-Geral do Território (LiDAR 2024, OrtoSat 2023), CC BY 4.0 · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, ODbL · Reference photos: <a href="https://commons.wikimedia.org">Wikimedia Commons</a> contributors (CC BY / CC BY-SA) · Ground textures: <a href="https://polyhaven.com">Poly Haven</a> (CC0). Trees placed from the LiDAR canopy.</p>
+    </div>
+  </div>
+</div>
+
+<div id="hint" class="plaque" hidden></div>
+
+<div id="hud" hidden>
+  <div id="mapbox" class="plaque"><canvas id="mini" width="392" height="392"></canvas><small>Click the map to go there</small></div>
+  <div id="pad" aria-label="Walk">
+    <button class="ghost" data-k="KeyW" aria-label="Forward">▲</button>
+    <button class="ghost" data-k="KeyA" aria-label="Left">◀</button>
+    <button class="ghost" data-k="KeyS" aria-label="Back">▼</button>
+    <button class="ghost" data-k="KeyD" aria-label="Right">▶</button>
+  </div>
+  <div id="ctrl" class="plaque">
+    <label for="sun"><span>Time of day</span><span id="sunv">16:00</span></label>
+    <input id="sun" type="range" min="6.5" max="20" step="0.25" value="16">
+    <div class="row" style="margin-top:6px">
+      <button id="mode" class="ghost" style="flex:1">Bird's-eye view</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="app.js?v=20261209p2"></script>
+</body>
+</html>

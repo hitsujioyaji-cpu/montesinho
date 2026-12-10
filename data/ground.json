@@ -1,0 +1,57 @@
+{
+ "dry": {
+  "file": "ground/dry.jpg",
+  "nor": "ground/dry_nor.jpg",
+  "size_m": 2.0,
+  "mean_linear": [
+   0.4332,
+   0.3098,
+   0.2045
+  ],
+  "credit": "Withered Grass by Charlotte Baglioni, Poly Haven, CC0 - https://polyhaven.com/a/withered_grass\nreal-world size (mm): [1999.9996423721313, 1999.9996423721313]"
+ },
+ "lush": {
+  "file": "ground/lush.jpg",
+  "nor": "ground/lush_nor.jpg",
+  "size_m": 2.0,
+  "mean_linear": [
+   0.3259,
+   0.2398,
+   0.1052
+  ],
+  "credit": "Leafy Grass by Charlotte Baglioni, Poly Haven, CC0 - https://polyhaven.com/a/leafy_grass\nreal-world size (mm): [2000, 2000]"
+ },
+ "scrub": {
+  "file": "ground/scrub.jpg",
+  "nor": "ground/scrub_nor.jpg",
+  "size_m": 4.0,
+  "mean_linear": [
+   0.3186,
+   0.1851,
+   0.0824
+  ],
+  "credit": "Dry Ground Rocks by Rob Tuytel, Poly Haven, CC0 - https://polyhaven.com/a/dry_ground_rocks\nreal-world size (mm): [4000, 4000]"
+ },
+ "litter": {
+  "file": "ground/litter.jpg",
+  "nor": "ground/litter_nor.jpg",
+  "size_m": 3.0,
+  "mean_linear": [
+   0.2992,
+   0.1805,
+   0.0544
+  ],
+  "credit": "Forest Leaves 02 by Rob Tuytel, Poly Haven, CC0 - https://polyhaven.com/a/forest_leaves_02\nreal-world size (mm): [3000.9725093841553, 3000.9801387786865]"
+ },
+ "rock": {
+  "file": "ground/rock.jpg",
+  "nor": "ground/rock_nor.jpg",
+  "size_m": 3.0,
+  "mean_linear": [
+   0.1667,
+   0.1594,
+   0.1021
+  ],
+  "credit": "Mossy Rock by Rob Tuytel, Poly Haven, CC0 - https://polyhaven.com/a/mossy_rock\nreal-world size (mm): [3000, 3000]"
+ }
+}

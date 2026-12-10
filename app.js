@@ -1,0 +1,1371 @@
+// Old town / village walk-through (Lagos, Montesinho, ...: the site comes from data/scene.json). Local metres: X east, Y north, 0..SIZE. three.js: x = X - H, z = H - Y.
+import * as THREE from "three";
+import { MapControls } from "three/addons/controls/MapControls.js";
+import { Sky } from "three/addons/objects/Sky.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+const $ = (id) => document.getElementById(id);
+const MAX_ATLAS = 8; // street-photo atlases the wall shader can use
+const EYE = 1.7, WALK = 3.2, RUN = 8, RADIUS = 0.35;
+
+// ---------------------------------------------------------------- loading with progress
+const parts = { terrain: [0, 6.0e5], scene: [0, 5.8e6], ortho: [0, 4.2e6] }; // expected sizes, for the bar
+function showProgress() {
+  const got = Object.values(parts).reduce((a, p) => a + p[0], 0);
+  const all = Object.values(parts).reduce((a, p) => a + Math.max(p[0], p[1]), 0);
+  $("prog").style.width = `${Math.min(100, (100 * got) / all).toFixed(1)}%`;
+  $("status").textContent = `Loading the ${PLACE}… ${(got / 1e6).toFixed(1)} of ${(all / 1e6).toFixed(1)} MB`;
+}
+async function fetchBytes(url, key, tries = 3) {
+  try { return await fetchOnce(url, key); }
+  catch (err) { if (tries <= 1) throw err; parts[key][0] = 0; return fetchBytes(url, key, tries - 1); }
+}
+async function fetchOnce(url, key) {
+  const res = await fetch(url, { cache: "no-cache" }); // always revalidate: data files keep their names between versions
+  if (!res.ok) throw new Error(`${url}: ${res.status}`);
+  const len = Number(res.headers.get("Content-Length")) || parts[key][1];
+  parts[key][1] = len;
+  const reader = res.body.getReader();
+  const chunks = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    parts[key][0] += value.length;
+    showProgress();
+  }
+  return new Blob(chunks);
+}
+
+// ---------------------------------------------------------------- renderer, scene, sky
+const canvas = $("view");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.85;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 5000);
+const sky = new Sky();
+sky.scale.setScalar(4500);
+sky.material.uniforms.turbidity.value = 4;
+sky.material.uniforms.rayleigh.value = 1.2;
+sky.material.uniforms.mieCoefficient.value = 0.004;
+sky.material.uniforms.mieDirectionalG.value = 0.8;
+scene.add(sky);
+const pmrem = new THREE.PMREMGenerator(renderer);
+const skyScene = new THREE.Scene();
+const skyForEnv = new Sky();
+skyForEnv.scale.setScalar(4500);
+for (const k of ["turbidity", "rayleigh", "mieCoefficient", "mieDirectionalG"])
+  skyForEnv.material.uniforms[k].value = sky.material.uniforms[k].value;
+skyScene.add(skyForEnv);
+let envRT = null;
+
+const sun = new THREE.DirectionalLight(0xfff1dc, 3.2);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -140, right: 140, top: 140, bottom: -140, near: 1, far: 1500 });
+sun.shadow.bias = -0.0008;
+sun.shadow.normalBias = 0.12;
+scene.add(sun, sun.target);
+const hemi = new THREE.HemisphereLight(0xcfe3ff, 0xb59c7a, 0.55);
+scene.add(hemi);
+scene.fog = new THREE.Fog(0xd3dde6, 300, 2200);
+const sunDir = new THREE.Vector3();
+
+function setSun(hour) {
+  // Lagos (37.1 N) in summer: sunrise ~6:30 in the east-north-east, noon altitude ~73 deg
+  const t = (hour - 6.5) / 13.5;
+  const elev = Math.max(2, 73 * Math.sin(Math.PI * t));
+  const azim = 70 + 220 * t; // degrees clockwise from north
+  const phi = THREE.MathUtils.degToRad(90 - elev), theta = THREE.MathUtils.degToRad(azim);
+  sunDir.set(Math.sin(phi) * Math.sin(theta), Math.cos(phi), -Math.sin(phi) * Math.cos(theta));
+  sky.material.uniforms.sunPosition.value.copy(sunDir);
+  skyForEnv.material.uniforms.sunPosition.value.copy(sunDir);
+  const low = 1 - Math.min(1, elev / 25);
+  sun.color.setRGB(1, 0.93 - 0.25 * low, 0.84 - 0.42 * low);
+  sun.intensity = 1.2 + 2.2 * Math.min(1, elev / 30);
+  hemi.intensity = 0.25 + 0.35 * Math.min(1, elev / 30);
+  if (envRT) envRT.dispose();
+  envRT = pmrem.fromScene(skyScene);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 0.55;
+  $("sunv").textContent = `${String(Math.floor(hour)).padStart(2, "0")}:${String(Math.round((hour % 1) * 60)).padStart(2, "0")}`;
+}
+
+// ---------------------------------------------------------------- shared GLSL
+const GLSL_NOISE = /* glsl */ `
+float h21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),u.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x), u.y); }
+vec3 lin(vec3 c){ return pow(c, vec3(2.2)); }
+// nearest and second-nearest cell distance and a random id of the nearest cell (rubble stones, setts)
+vec3 cells(vec2 p){ vec2 i=floor(p), f=fract(p); float d1=8.0, d2=8.0, id=0.0;
+  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){ vec2 o=vec2(x,y); vec2 c=o+vec2(h21(i+o),h21(i+o+17.0))*0.8+0.1;
+    float d=length(c-f); if(d<d1){d2=d1;d1=d;id=h21(i+o+3.7);} else if(d<d2) d2=d; }
+  return vec3(d1,d2,id); }
+`;
+
+// ---------------------------------------------------------------- world build
+let SIZE, N, H, heights, blocked, BLK;
+// site style from scene.json: "lagos" (whitewash, barrel tiles, sea) or "stone" (mountain village:
+// granite and schist rubble walls, slate roofs, cobbled and earth lanes, no sea)
+let STONE = false;
+const PLACE = document.body.dataset.place || "town";   // word used in the status messages
+const STONE_DEF = () => (STONE ? "#define STONE 1\n" : "");
+const hAt = (X, Y) => {
+  const j = THREE.MathUtils.clamp(X, 0, SIZE - 0.001), i = THREE.MathUtils.clamp(Y, 0, SIZE - 0.001);
+  const j0 = Math.floor(j), i0 = Math.floor(i), fj = j - j0, fi = i - i0, k = i0 * N + j0;
+  return (heights[k] * (1 - fj) + heights[k + 1] * fj) * (1 - fi) + (heights[k + N] * (1 - fj) + heights[k + N + 1] * fj) * fi;
+};
+
+function buildTerrain(orthoTex, streetTex, ground) {
+  const pos = new Float32Array(N * N * 3), uv = new Float32Array(N * N * 2);
+  for (let i = 0, k = 0; i < N; i++)
+    for (let j = 0; j < N; j++, k++) {
+      pos[3 * k] = j - H; pos[3 * k + 1] = heights[k]; pos[3 * k + 2] = H - i;
+      uv[2 * k] = j / (N - 1); uv[2 * k + 1] = i / (N - 1);
+    }
+  const idx = new Uint32Array((N - 1) * (N - 1) * 6);
+  for (let i = 0, t = 0; i < N - 1; i++)
+    for (let j = 0; j < N - 1; j++) {
+      const a = i * N + j, b = a + 1, c = a + N, d = c + 1;
+      idx.set([a, b, c, b, d, c], t); t += 6;
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ map: orthoTex, roughness: 1.0, envMapIntensity: 0.6 });
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uStreet = { value: streetTex };
+    sh.uniforms.uSize = { value: SIZE };
+    let gdef = "";
+    if (ground) {   // tiling ground textures blended by the LiDAR/photo ground-cover mask (ground_and_trees.py)
+      gdef = "#define GROUND 1\n";
+      sh.uniforms.uGMask = { value: ground.mask };
+      for (const k of GROUND_KINDS) {
+        sh.uniforms[`uG_${k}`] = { value: ground.tex[k] };
+        sh.uniforms[`uGN_${k}`] = { value: ground.nor[k] };
+        sh.uniforms[`uGM_${k}`] = { value: new THREE.Vector4(...ground.desc[k].mean_linear, ground.desc[k].size_m) };
+      }
+      sh.vertexShader = sh.vertexShader.replace("void main() {", "varying float vUp; varying vec3 vWN;\nvoid main() {\n  vUp = normal.y; vWN = normal;");
+    }
+    sh.fragmentShader = sh.fragmentShader
+      .replace("void main() {", `${STONE_DEF()}${gdef}uniform sampler2D uStreet; uniform float uSize;\n${GLSL_NOISE}
+vec2 voro(vec2 p){ return cells(p).xy; }
+#ifdef GROUND
+varying float vUp; varying vec3 vWN;
+uniform sampler2D uGMask;
+${GROUND_KINDS.map((k) => `uniform sampler2D uG_${k}; uniform sampler2D uGN_${k}; uniform vec4 uGM_${k};`).join("\n")}
+vec3 gN = vec3(0.0, 0.0, 1.0);   // the ground's tangent-space normal (x east, y north), used in the normal pass
+float gNs = 0.0;                  // how much of it to apply (none on the lanes)
+const mat2 GR = mat2(0.8, -0.6, 0.6, 0.8);
+// one PBR ground texture at its real size, plus a second rotated sample at another scale mixed in by
+// broad noise (hides the repeat). Colour comes back as a ratio to the texture's mean (it multiplies the
+// aerial photo's broad colour); the normal is added to gN, weighted.
+vec3 gpbr(sampler2D t, sampler2D tn, vec4 m, vec2 wp, float s, float w){
+  vec2 uv = wp / m.w;
+  vec2 uv2 = GR * uv * 0.61 + 0.37;
+  vec3 a = mix(texture2D(t, uv).rgb, texture2D(t, uv2).rgb, s) / m.rgb;
+  vec3 na = texture2D(tn, uv).xyz * 2.0 - 1.0;
+  vec3 nb = texture2D(tn, uv2).xyz * 2.0 - 1.0;
+  nb.xy = transpose(GR) * nb.xy;            // the rotated sample's relief, turned back
+  gN += w * mix(na, nb, s);
+  return a;
+}
+#endif
+void main() {`)
+      .replace("#include <map_fragment>", `#include <map_fragment>
+{ vec2 wp = vMapUv * uSize;
+  vec4 sm = texture2D(uStreet, vMapUv);
+  vec3 base = diffuseColor.rgb;
+  // the photo has the sun's shadows baked in: keep its hue, pull its brightness towards the middle
+  float lum = dot(base, vec3(0.2126,0.7152,0.0722));
+  base = base / max(lum, 0.004) * mix(lum, 0.22, 0.6);
+#ifdef GROUND
+  { // the cover map is 1 m per pixel: jitter where it is read, so its cells don't show as squares
+    vec2 jit = (vec2(vnoise(wp * 0.9), vnoise(wp * 0.9 + 17.3)) - 0.5) * 1.4 / uSize;
+    vec3 w = texture2D(uGMask, vMapUv + jit).rgb;
+    float dry = max(0.0, 1.0 - w.r - w.g - w.b);
+    float s = smoothstep(0.3, 0.7, vnoise(wp * 0.045));
+    float rock = smoothstep(0.80, 0.62, vUp + 0.12 * (vnoise(wp * 0.35) - 0.5));
+    float soil = 1.0 - rock;
+    vec3 d = gpbr(uG_dry, uGN_dry, uGM_dry, wp, s, dry * soil) * dry
+           + gpbr(uG_lush, uGN_lush, uGM_lush, wp, s, w.r * soil) * w.r
+           + gpbr(uG_scrub, uGN_scrub, uGM_scrub, wp, s, w.g * soil) * w.g
+           + gpbr(uG_litter, uGN_litter, uGM_litter, wp, s, w.b * soil) * w.b;
+    vec3 rk = gpbr(uG_rock, uGN_rock, uGM_rock, wp, s, rock);
+    // only the photo's broad colour (about 2 m): its own pixels and the painted-out trees look smeared
+    vec3 low = texture2D(map, vMapUv, 3.0).rgb;
+    float ll = dot(low, vec3(0.2126,0.7152,0.0722));
+    low = low / max(ll, 0.004) * mix(ll, 0.22, 0.6);
+    low *= 0.93 + 0.14 * vnoise(wp * 0.02);                         // large, soft variation
+    d = mix(vec3(dot(d, vec3(0.2126,0.7152,0.0722))), d, 0.7);      // texture detail, most of its colour
+    vec3 gc = low * clamp(d, 0.0, 2.6);
+    gc = mix(vec3(dot(gc, vec3(0.2126,0.7152,0.0722))), gc, 0.7 - 0.12 * w.r);   // the photo's greens are oversaturated
+    float bl = dot(low, vec3(0.2126,0.7152,0.0722));
+    vec3 rcol = rk * uGM_rock.rgb * (bl / dot(uGM_rock.rgb, vec3(0.2126,0.7152,0.0722)));
+    base = mix(gc, rcol, rock);
+    gNs = 1.0;
+  }
+#else
+  float dn = 0.5*vnoise(wp*1.3) + 0.5*vnoise(wp*4.7);
+  base *= 0.86 + 0.28*dn;
+#endif
+  // calcada portuguesa: small pale limestone setts with dark joints, faded out where too small to see
+  float px = max(fwidth(wp.x), fwidth(wp.y));
+#ifdef STONE
+  // granite setts and loose stones in the village lanes, set in earth
+  const float SETT = 0.24;
+  float detail = 1.0 - smoothstep(0.04, 0.11, px);
+  vec2 v = voro(wp/SETT);
+  float edge = mix(0.7, smoothstep(0.04, 0.16, v.y - v.x), detail);
+  float tone = mix(0.5, h21(floor(wp/SETT)), detail);
+  vec3 stone = lin(mix(vec3(0.30,0.29,0.27), vec3(0.47,0.45,0.41), tone));
+  vec3 cob = mix(lin(vec3(0.25,0.21,0.16)), stone, edge);
+  cob *= mix(vec3(1.0), clamp(base*3.0, 0.6, 1.2), 0.35);
+  vec3 asph = lin(vec3(0.27,0.27,0.28)) * (0.85 + 0.3*vnoise(wp*3.0));
+  asph = mix(asph, base, 0.3);
+  vec3 earth = mix(lin(vec3(0.42,0.35,0.27)), base, 0.45) * (0.85 + 0.3*vnoise(wp*2.3));
+  diffuseColor.rgb = mix(mix(mix(base, earth, sm.b), cob, sm.r), asph, sm.g);
+#ifdef GROUND
+  gNs *= 1.0 - clamp(sm.r + sm.g + sm.b, 0.0, 1.0);   // no ground relief on the lanes
+#endif
+#else
+  float detail = 1.0 - smoothstep(0.02, 0.06, px);
+  vec2 v = voro(wp/0.13);
+  float edge = mix(0.75, smoothstep(0.03, 0.11, v.y - v.x), detail);
+  float tone = mix(0.5, h21(floor(wp/0.13)), detail);
+  vec3 stone = lin(mix(vec3(0.78,0.75,0.68), vec3(0.88,0.86,0.80), tone));
+  vec3 cob = mix(lin(vec3(0.52,0.49,0.44)), stone, edge);
+  cob *= mix(vec3(1.0), clamp(base*3.0, 0.6, 1.2), 0.3);
+  vec3 asph = lin(vec3(0.26,0.26,0.27)) * (0.85 + 0.3*vnoise(wp*3.0));
+  asph = mix(asph, base, 0.3);
+  diffuseColor.rgb = mix(mix(base, cob, sm.r), asph, sm.g);
+#endif
+}`)
+      .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+#ifdef GROUND
+  { // tangent frame on the terrain: x east, y north (the textures' u and v), z the terrain's normal
+    vec3 Nw = normalize(vWN);
+    vec3 T = normalize(vec3(1.0, 0.0, 0.0) - Nw * Nw.x);
+    vec3 B = cross(Nw, T);
+    vec3 n = normalize(mix(vec3(0.0, 0.0, 1.0), normalize(gN), gNs));
+    vec3 nw = normalize(T * n.x + B * n.y + Nw * n.z);
+    normal = normalize((viewMatrix * vec4(nw, 0.0)).xyz);
+  }
+#endif`);
+  };
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+function buildStreetMask(streets, buildings) {
+  const S = 3072, k = S / SIZE;
+  const c = document.createElement("canvas");
+  c.width = c.height = S;
+  const x = c.getContext("2d");
+  x.fillStyle = "#000"; x.fillRect(0, 0, S, S);
+  x.lineCap = x.lineJoin = "round";
+  // the lanes between houses are paved even where OSM has no street: pave a band round every building
+  // (4 m in a town, 2.5 m of setts in a village)
+  x.strokeStyle = "#ff0000"; x.lineWidth = (STONE ? 5 : 8) * k;
+  for (const b of buildings) {
+    x.beginPath();
+    b.r[0].forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k)));
+    x.closePath(); x.stroke();
+  }
+  const asphalt = new Set(["primary", "secondary", "tertiary", "unclassified"]);
+  // in a village, field tracks and footpaths are earth (blue channel), streets are setts (red)
+  const earth = new Set(["track", "path", "footway", "bridleway"]);
+  const paint = (s, pass) => (pass ? "#00ff00" : STONE && earth.has(s.k) ? "#0000ff" : "#ff0000");
+  x.globalCompositeOperation = "lighter";
+  for (const s of streets)
+    if (STONE && earth.has(s.k)) {
+      x.strokeStyle = paint(s, false); x.lineWidth = Math.max(s.w, 2) * k;
+      x.beginPath();
+      s.p.forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k)));
+      x.stroke();
+    }
+  x.globalCompositeOperation = "source-over";
+  for (const pass of [false, true])
+    for (const s of streets) {
+      if (asphalt.has(s.k) !== pass || (STONE && earth.has(s.k))) continue;
+      x.strokeStyle = x.fillStyle = paint(s, pass);
+      x.beginPath();
+      s.p.forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k)));
+      if (s.w === 0) x.fill();
+      else { x.lineWidth = s.w * k; x.stroke(); }
+    }
+  const t = new THREE.CanvasTexture(c);
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+
+function ringPieces(ring) {
+  // town-wall rings: one piece per edge, in the same form as the exported building pieces
+  return ring.map(([X1, Y1], a) => {
+    const [X2, Y2] = ring[(a + 1) % ring.length];
+    return [X1, Y1, X2, Y2, 0, Math.hypot(X2 - X1, Y2 - Y1), -999];
+  });
+}
+
+function wallQuads(pieces, g, t, seed, kind, out, photoOf) {
+  // one vertical quad per wall piece; uv = (distance along the whole edge, height above ground);
+  // info = (edge length, height, seed, kind). A piece against a neighbour is hidden up to the neighbour's
+  // top and drawn as a blank party wall above it (kind 2). photoOf(piece index) gives the piece's
+  // street-photo tile [atlas, x, y, w, h] (pixels) or nothing.
+  const H2 = t - g;
+  pieces.forEach(([X1, Y1, X2, Y2, s0, L, nb], pi) => {
+    const dx = X2 - X1, dy = Y2 - Y1, len = Math.hypot(dx, dy);
+    if (len < 0.02) return;
+    const party = nb > -999;
+    if (party && nb >= t - 0.05) return;
+    const ph = !party && photoOf ? photoOf(pi) : null;
+    const nx = dy / len, nz = dx / len; // outward normal in three.js space for a counter-clockwise ring
+    const bot = party ? nb : g - 1.5;
+    const k = party && kind === 0 ? 2 : kind;
+    // a per-building outward nudge of 0.5-3.5 cm, so coincident walls of two buildings never flicker
+    const off = 0.005 + 0.03 * seed, ox = (dy / len) * off, oy = (-dx / len) * off;
+    const quad = [[X1 + ox - H, bot, H - Y1 - oy], [X2 + ox - H, bot, H - Y2 - oy],
+                  [X2 + ox - H, t, H - Y2 - oy], [X1 + ox - H, t, H - Y1 - oy]];
+    const uvq = [[s0, bot - g], [s0 + len, bot - g], [s0 + len, H2], [s0, H2]];
+    const loc = [0, 1, 1, 0];
+    for (const q of [0, 1, 2, 0, 2, 3]) {
+      out.p.push(...quad[q]); out.n.push(nx, 0, nz); out.uv.push(...uvq[q]); out.info.push(L, H2, seed, k);
+      if (out.atl) { out.atl.push(ph ? ph[0] : -1); out.rect.push(...(ph ? ph.slice(1) : [0, 0, 0, 0])); out.loc.push(loc[q]); }
+    }
+  });
+}
+
+function roofTris(rings, top, out) {
+  const contour = rings[0].map(([X, Y]) => new THREE.Vector2(X, Y));
+  const holes = rings.slice(1).map((r) => r.map(([X, Y]) => new THREE.Vector2(X, Y)));
+  const faces = THREE.ShapeUtils.triangulateShape(contour, holes);
+  const all = contour.concat(...holes);
+  for (const f of faces) {
+    let [a, b, c] = f.map((i) => all[i]);
+    if ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < 0) [b, c] = [c, b]; // counter-clockwise from above
+    for (const p of [a, b, c]) { out.p.push(p.x - H, top, H - p.y); out.uv.push(p.x / SIZE, p.y / SIZE); }
+  }
+}
+
+// Barrel roof tiles (telha de canudo): 8 columns x 6 courses = 1.76 m x 2.04 m, seamless
+const TILE_W = 1.76, TILE_H = 2.04;
+function makeTileTexture() {
+  const S = 1024, cols = 8, rows = 6, cw = S / cols, rh = S / rows;
+  const c = document.createElement("canvas");
+  c.width = c.height = S;
+  const x = c.getContext("2d");
+  x.fillStyle = "#4a2416"; x.fillRect(0, 0, S, S);
+  let s = 7;
+  const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  for (let r = rows; r >= -1; r--)                     // draw from the bottom so upper courses overlap lower ones
+    for (let k = -1; k <= cols; k++) {
+      const cap = (k & 1) === 1;                        // alternate channel (concave) and cap (convex) tiles
+      const off = (r & 1) * rh * 0.5;
+      const x0 = k * cw, y0 = r * rh + off - rh * 0.18, w = cw * (cap ? 1.12 : 0.98), h = rh * 1.18;
+      const hue = 12 + rnd() * 14, sat = 48 + rnd() * 22, lig = (cap ? 44 : 34) + rnd() * 14;
+      const g = x.createLinearGradient(x0, 0, x0 + w, 0);
+      const edge = `hsl(${hue},${sat}%,${lig - (cap ? 16 : -6)}%)`, mid = `hsl(${hue},${sat}%,${lig + (cap ? 8 : -6)}%)`;
+      g.addColorStop(0, edge); g.addColorStop(0.5, mid); g.addColorStop(1, edge);
+      for (const dx of [0, S, -S])
+        for (const dy of [0, S, -S]) {
+          x.fillStyle = g;
+          x.save(); x.translate(dx + (cap ? -cw * 0.06 : cw * 0.01), dy);
+          x.beginPath(); x.roundRect(x0, y0, w, h, cw * 0.25); x.fill();
+          x.fillStyle = "rgba(20,8,4,0.35)"; x.fillRect(x0, y0 + h - rh * 0.07, w, rh * 0.07);   // shadow of the course above
+          if (rnd() < 0.12) { x.fillStyle = `rgba(${70 + rnd() * 40},${70 + rnd() * 30},40,0.25)`;  // lichen / grime
+            x.beginPath(); x.ellipse(x0 + w * rnd(), y0 + h * rnd(), cw * 0.3, rh * 0.15, 0, 0, 7); x.fill(); }
+          x.restore();
+        }
+    }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+
+// Slate (lousa) for mountain villages: 8 columns x 6 courses of rough grey-blue slabs = 2.4 m x 1.5 m, seamless
+const SLATE_W = 2.4, SLATE_H = 1.5;
+function makeSlateTexture() {
+  const S = 1024, cols = 8, rows = 6, cw = S / cols, rh = S / rows;
+  const c = document.createElement("canvas");
+  c.width = c.height = S;
+  const x = c.getContext("2d");
+  x.fillStyle = "#1b1d20"; x.fillRect(0, 0, S, S);
+  let s = 11;
+  const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  for (let r = rows; r >= -1; r--)
+    for (let k = -1; k <= cols; k++) {
+      const off = (r & 1) * cw * 0.5 + (rnd() - 0.5) * cw * 0.2;
+      const x0 = k * cw + off + cw * 0.03, w = cw * (0.9 + rnd() * 0.12), y0 = r * rh - rh * 0.25, h = rh * 1.25;
+      const lig = 22 + rnd() * 14, hue = 200 + rnd() * 30, sat = 4 + rnd() * 8;
+      for (const dx of [0, S, -S])
+        for (const dy of [0, S, -S]) {
+          x.save(); x.translate(dx, dy);
+          x.fillStyle = `hsl(${hue},${sat}%,${lig}%)`;
+          x.beginPath();                                            // a slightly ragged slab
+          x.moveTo(x0 + rnd() * 4, y0); x.lineTo(x0 + w - rnd() * 4, y0);
+          x.lineTo(x0 + w - rnd() * 6, y0 + h - rnd() * 8); x.lineTo(x0 + rnd() * 6, y0 + h - rnd() * 6); x.fill();
+          x.fillStyle = "rgba(0,0,0,0.4)"; x.fillRect(x0, y0 + h - rh * 0.06, w, rh * 0.06);   // shadow of the course above
+          if (rnd() < 0.25) { x.fillStyle = `rgba(${150 + rnd() * 60},${150 + rnd() * 50},${90 + rnd() * 40},0.22)`;  // lichen
+            x.beginPath(); x.ellipse(x0 + w * rnd(), y0 + h * rnd(), cw * (0.1 + rnd() * 0.2), rh * 0.1, 0, 0, 7); x.fill(); }
+          x.restore();
+        }
+    }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+
+function pitchedTris(roof, out) {
+  // exported hipped roof (local X, Y, Z triples + triangle indices), turned to face up
+  const v = roof.v, f = roof.f;
+  for (let t = 0; t < f.length; t += 3) {
+    let [a, b, c] = [f[t], f[t + 1], f[t + 2]].map((i) => [v[3 * i], v[3 * i + 1], v[3 * i + 2]]);
+    if ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0) [b, c] = [c, b];
+    for (const [X, Y, Z] of [a, b, c]) { out.p.push(X - H, Z, H - Y); out.uv.push(X / SIZE, Y / SIZE); }
+  }
+}
+
+function buildTown(data, orthoTex, facades) {
+  const W = { p: [], n: [], uv: [], info: [], col: [], atl: [], rect: [], loc: [] }, R = { p: [], uv: [] }, P = { p: [], uv: [] };
+  const rnd = (i) => { const s = Math.sin(i * 12.9898 + 4.1) * 43758.5453; return s - Math.floor(s); };
+  const photos = facades && facades.meta.n === data.buildings.length ? facades.meta.pieces : {};
+  data.buildings.forEach((b, i) => {
+    const seed = rnd(i + 1);
+    const n0 = W.p.length;
+    const mine = photos[i] ? new Map(photos[i].map(([pi, ...rest]) => [pi, rest])) : null;
+    wallQuads(b.e, b.g, b.t, seed, 0, W, mine ? (pi) => mine.get(pi) : null);
+    const c = b.c || [-1, -1, -1];          // facade colour sampled from street photos, if any
+    for (let k = n0; k < W.p.length; k += 3) W.col.push(...c);
+    if (b.roof) pitchedTris(b.roof, P);
+    else roofTris(b.r, b.t, R);
+  });
+  data.walls.forEach((w, i) => {
+    const n0 = W.p.length;
+    wallQuads(ringPieces(w.r[0]), w.g, w.t, rnd(i + 999), 1, W, null);
+    for (let k = n0; k < W.p.length; k += 3) W.col.push(-1, -1, -1);
+    roofTris(w.r, w.t, R);
+  });
+  const wg = new THREE.BufferGeometry();
+  wg.setAttribute("position", new THREE.Float32BufferAttribute(W.p, 3));
+  wg.setAttribute("normal", new THREE.Float32BufferAttribute(W.n, 3));
+  wg.setAttribute("uv", new THREE.Float32BufferAttribute(W.uv, 2));
+  wg.setAttribute("aInfo", new THREE.Float32BufferAttribute(W.info, 4));
+  wg.setAttribute("aCol", new THREE.Float32BufferAttribute(W.col, 3));
+  wg.setAttribute("aAtl", new THREE.Float32BufferAttribute(W.atl, 1));
+  wg.setAttribute("aRect", new THREE.Float32BufferAttribute(W.rect, 4));
+  wg.setAttribute("aLoc", new THREE.Float32BufferAttribute(W.loc, 1));
+  const wm = new THREE.MeshStandardMaterial({ roughness: 0.9 });
+  // street-photo atlases (up to 4); a missing one is a 1x1 grey placeholder
+  const atl = [...Array(MAX_ATLAS).keys()].map((k) => (facades && facades.tex[k]) || new THREE.DataTexture(new Uint8Array([200, 200, 200, 255]), 1, 1));
+  atl.forEach((t) => { t.needsUpdate = true; });
+  const asz = [...Array(MAX_ATLAS).keys()].map((k) => new THREE.Vector2(...((facades && facades.meta.atlases[k]) || [1, 1])));
+  wm.onBeforeCompile = (sh) => {
+    atl.forEach((t, k) => { sh.uniforms[`uF${k}`] = { value: t }; sh.uniforms[`uFS${k}`] = { value: asz[k] }; });
+    sh.vertexShader = sh.vertexShader
+      .replace("void main() {", `attribute vec4 aInfo; attribute vec3 aCol; attribute float aAtl; attribute vec4 aRect; attribute float aLoc;
+flat varying vec4 vInfo; varying vec2 vF; flat varying vec3 vCol; flat varying float vAtl; flat varying vec4 vRect; varying float vLoc;
+void main() {`)
+      .replace("#include <uv_vertex>", "#include <uv_vertex>\nvInfo = aInfo; vF = uv; vCol = aCol; vAtl = aAtl; vRect = aRect; vLoc = aLoc;");
+    sh.fragmentShader = sh.fragmentShader
+      .replace("void main() {", `${STONE_DEF()}flat varying vec4 vInfo; varying vec2 vF; flat varying vec3 vCol; flat varying float vAtl; flat varying vec4 vRect; varying float vLoc;
+${[...Array(MAX_ATLAS).keys()].map((k) => `uniform sampler2D uF${k}; uniform vec2 uFS${k};`).join("\n")}
+vec3 facadePhoto(float a, vec2 px) {   // px in atlas pixels, y down
+${[...Array(MAX_ATLAS).keys()].map((k) => `  if (a < ${k}.5) return texture2D(uF${k}, vec2(px.x / uFS${k}.x, 1.0 - px.y / uFS${k}.y)).rgb;`).join("\n")}
+  return vec3(0.8);
+}
+vec3 photoGlow = vec3(0.0);
+${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
+      .replace("#include <color_fragment>", `#include <color_fragment>
+{ float s = vF.x, v = vF.y, L = vInfo.x, Hh = vInfo.y, seed = vInfo.z, kind = vInfo.w;
+  vec3 col;
+  if (kind > 0.5 && kind < 1.5) {  // town wall: coursed sandstone blocks (kind 2 = blank party wall)
+    float row = floor(v/0.45); float off = mod(row,2.0)*0.5;
+    vec2 b = vec2(fract(s/0.9+off), fract(v/0.45));
+    float joint = max(step(b.x,0.05), step(b.y,0.09));
+    float n = h21(vec2(floor(s/0.9+off), row));
+    col = mix(vec3(0.74,0.63,0.47), vec3(0.60,0.50,0.38), n) * (1.0 - 0.32*joint);
+    col *= 0.9 + 0.2*vnoise(vec2(s*0.4, v*0.8));
+    if (v > Hh - 0.6) col *= 1.08;
+  } else {
+#ifdef STONE
+    // village house: granite and schist rubble laid in rough courses, a few small deep-set windows with
+    // timber frames, plank doors, granite quoins at the house ends. Each 6-10 m of frontage is one house.
+    float hw0 = 6.0 + 4.0*h21(vec2(seed*17.0, 1.7));
+    float house = floor(s / hw0), hs = s - house*hw0;
+    float hseed = fract(seed*7.31 + house*0.6180339);
+    // rubble: irregular stones, wider than tall, from a stretched cell pattern
+    vec2 sp = vec2(s / 0.42, v / 0.22) + vec2(seed*31.0, 0.0);
+    vec3 cv = cells(sp);
+    float n = cv.z;
+    vec3 granite = vec3(0.50,0.47,0.42), schist = vec3(0.37,0.33,0.28), rust = vec3(0.49,0.38,0.27);
+    vec3 stone = n < 0.42 ? granite : n < 0.78 ? schist : rust;
+    stone *= 0.8 + 0.3*fract(n*7.13);
+    stone *= 0.82 + 0.3*vnoise(vec2(s*3.1, v*3.1)) * (0.7 + 0.3*vnoise(vec2(s*11.0, v*11.0)));
+    float e = (cv.y - cv.x) * 0.2;                    // distance to the joint, roughly in metres
+    col = mix(vec3(0.16,0.14,0.12), stone*(0.8 + 0.2*smoothstep(0.0, 0.06, e)), smoothstep(0.006, 0.022, e));
+    col *= 1.0 - 0.15*smoothstep(1.0, 0.0, v);           // damp and moss near the ground
+    col = mix(col, col*vec3(0.85,0.95,0.75), 0.35*smoothstep(0.6, 0.0, v)*vnoise(vec2(s*1.3, 0.5)));
+    // quoins: big alternating granite blocks at the ends of each house
+    float qd = min(hs, hw0 - hs);
+    if (kind < 1.5 && qd < 0.55 && L > 2.0) {
+      float qr = floor(v / 0.4); float qw = mod(qr, 2.0) < 0.5 ? 0.55 : 0.32;
+      if (qd < qw) { float qe = min(qw - qd, min(fract(v/0.4), 1.0 - fract(v/0.4))*0.4);
+        col = mix(vec3(0.24,0.22,0.19), granite*(0.92 + 0.12*h21(vec2(qr, hseed))), smoothstep(0.012, 0.03, qe)); }
+    }
+    float span = L > hw0 ? hw0 : L;
+    float nWin = kind > 1.5 ? 0.0 : floor(span / 3.8);
+    if (nWin >= 1.0 && v > 0.0 && v < Hh - 0.6) {
+      float base = L > hw0 ? hs : s;
+      float sp = span / nWin, wi = floor(base / sp), lx = base - (wi + 0.5)*sp;
+      float fl = floor(v / 2.8), ly = v - fl*2.8;
+      float r = h21(vec2(wi + hseed*97.0, fl + 3.0));
+      float hw = 0.36, yb = 1.05, yt = 2.0; bool door = false;
+      if (fl < 0.5) { if (r < 0.4) { door = true; hw = 0.5; yb = 0.0; yt = 2.05; } else if (r > 0.7) hw = -1.0; }
+      else if (r > 0.75) hw = -1.0;
+      float ax = abs(lx);
+      if (hw > 0.0) {
+        if (ax < hw + 0.16 && ly > yb - 0.16 && ly < yt + 0.18) {           // dressed granite surround
+          float le = min(hw + 0.16 - ax, min(ly - (yb - 0.16), yt + 0.18 - ly));
+          col = mix(vec3(0.3,0.28,0.25), granite*1.08, smoothstep(0.01, 0.025, le)); }
+        if (ax < hw && ly > yb && ly < yt) {
+          float b3 = fract(hseed*53.0 + wi*0.21);
+          vec3 wood = b3 < 0.45 ? vec3(0.26,0.15,0.08) : b3 < 0.75 ? vec3(0.44,0.13,0.08) : vec3(0.34,0.26,0.18);
+          if (door) { col = wood * (0.8 + 0.25*step(0.08, fract(lx/0.14 + 0.5)));       // vertical planks
+                      col *= 0.8 + 0.2*h21(vec2(floor(lx/0.14), hseed)); fRough = 0.8; }
+          else { col = vec3(0.05,0.06,0.07); fRough = 0.25;                              // dark glass
+                 if (hw - ax < 0.06 || abs(lx) < 0.025 || ly - yb < 0.06 || yt - ly < 0.06 || abs(ly - (yb + yt)*0.5) < 0.025)
+                   col = wood * 1.1; }                                                   // timber frame and bars
+        }
+      }
+    }
+#else
+    // a long frontage is a row of houses: each 5.5-9 m wide with its own paint and openings
+    float hw0 = 5.5 + 3.5*h21(vec2(seed*17.0, 1.7));
+    float house = floor(s / hw0), hs = s - house*hw0;
+    float hseed = fract(seed*7.31 + house*0.6180339);
+    float a = fract(hseed*13.7), b2 = fract(hseed*71.3);
+    vec3 wall = a<0.6 ? vec3(0.91,0.90,0.86) : a<0.72 ? vec3(0.94,0.80,0.50) : a<0.82 ? vec3(0.93,0.77,0.70)
+              : a<0.91 ? vec3(0.79,0.85,0.89) : vec3(0.87,0.67,0.50);
+    if (vCol.r >= 0.0) wall = vCol;                       // real colour from street-level photos
+    vec3 trim = b2<0.38 ? vec3(0.17,0.33,0.64) : b2<0.6 ? vec3(0.82,0.62,0.24) : b2<0.8 ? vec3(0.58,0.57,0.53) : vec3(0.30,0.46,0.33);
+    vec3 shut = b2<0.5 ? vec3(0.16,0.34,0.22) : vec3(0.36,0.22,0.13);
+    col = wall * (0.93 + 0.07*vnoise(vec2(s*0.7, v*0.35)));
+    col *= 1.0 - 0.12*smoothstep(1.2, 0.0, v);         // grime near the ground
+    if (v < 0.75) col = trim * 0.92;                     // barra: painted base band
+    if (v > Hh - 0.35 && v < Hh - 0.05) col = vec3(0.97); // cornice
+    if (kind < 1.5 && L > hw0 && hs < 0.22) col = mix(col, vec3(0.97), 0.9);     // pilaster between houses
+    float span = L > hw0 ? hw0 : L;
+    float nWin = kind > 1.5 ? 0.0 : floor(span / 3.1);
+    if (nWin >= 1.0 && v > 0.0 && v < Hh - 0.8) {
+      float base = L > hw0 ? hs : s;
+      float sp = span / nWin, wi = floor(base / sp), lx = base - (wi + 0.5)*sp;
+      float fl = floor(v / 3.0), ly = v - fl*3.0;
+      float r = h21(vec2(wi + hseed*97.0, fl + 3.0));
+      float hw = 0.48, yb = 1.0, yt = 2.35; bool door = false;
+      if (fl < 0.5) { if (r < 0.35) { door = true; hw = 0.55; yb = 0.0; yt = 2.4; } else if (r > 0.8) hw = -1.0; }
+      else if (r > 0.92) hw = -1.0;
+      float ax = abs(lx);
+      if (hw > 0.0) {
+        if (ax < hw + 0.12 && ly > yb - 0.12 && ly < yt + 0.12) col = vec3(0.97);       // stone surround
+        if (ax < hw && ly > yb && ly < yt) {
+          if (door) { col = vec3(0.32,0.19,0.10) * (0.75 + 0.25*h21(vec2(wi, hseed)));
+                      if (abs(lx) < 0.03 || abs(ly - 1.6) < 0.03) col *= 0.6; fRough = 0.6; }
+          else { col = vec3(0.05,0.06,0.075); fRough = 0.25;
+                 if (abs(lx) < 0.035 || abs(ly - (yb + 0.62*(yt-yb))) < 0.03) col = vec3(0.92); }
+        }
+        if (!door && fl > 0.5 && fract(hseed*31.0 + wi*0.37) < 0.4 && ax >= hw + 0.12 && ax < 2.0*hw + 0.12
+            && ly > yb && ly < yt) col = shut * (0.85 + 0.15*step(0.5, fract(ly*6.0)));
+      }
+    }
+#endif
+  }
+  diffuseColor.rgb = lin(col);
+  if (vAtl > -0.5) {                // real street photo of this wall: replaces the generated facade
+    float tv = clamp(1.0 - v / Hh, 0.0, 1.0);
+    vec2 px = vRect.xy + vec2(clamp(vLoc, 0.002, 0.998) * vRect.z, tv * vRect.w);
+    vec3 photo = facadePhoto(vAtl, px);
+    diffuseColor.rgb = photo;
+    fRough = 0.85;
+    photoGlow = photo * 0.3;        // the photo already carries daylight: keep it readable in shade
+  }
+}`)
+      .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nroughnessFactor = fRough;")
+      .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += photoGlow;");
+  };
+  const walls = new THREE.Mesh(wg, wm);
+  walls.castShadow = walls.receiveShadow = true;
+
+  const rg = new THREE.BufferGeometry();
+  rg.setAttribute("position", new THREE.Float32BufferAttribute(R.p, 3));
+  rg.setAttribute("uv", new THREE.Float32BufferAttribute(R.uv, 2));
+  rg.computeVertexNormals();
+  const fm = new THREE.MeshStandardMaterial({ map: orthoTex, roughness: 0.9 });
+  fm.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader
+      .replace("void main() {", `${GLSL_NOISE}\nvoid main() {`)
+      .replace("#include <map_fragment>", `
+{ // flat terraces (acoteias): the photo's colour without its blur, lifted, plus fine plaster grain
+  vec3 c = textureLod(map, vMapUv, 3.0).rgb;
+  float l = dot(c, vec3(0.2126,0.7152,0.0722));
+  c = c / max(l, 0.004) * mix(l, 0.45, 0.55);
+  vec2 wp = vMapUv * ${SIZE.toFixed(1)};
+  diffuseColor.rgb = c * (0.92 + 0.08 * vnoise(wp * 3.0) + 0.04 * vnoise(wp * 11.0));
+}`);
+  };
+  const roofs = new THREE.Mesh(rg, fm);
+  roofs.castShadow = roofs.receiveShadow = true;
+
+  // pitched roofs: photo colour with barrel-tile courses running along the slope
+  const pg = new THREE.BufferGeometry();
+  pg.setAttribute("position", new THREE.Float32BufferAttribute(P.p, 3));
+  pg.setAttribute("uv", new THREE.Float32BufferAttribute(P.uv, 2));
+  pg.computeVertexNormals();
+  const pm = new THREE.MeshStandardMaterial({ map: orthoTex, roughness: 0.75, side: THREE.DoubleSide });
+  const tileTex = STONE ? makeSlateTexture() : makeTileTexture();
+  const [TW, TH, TINT] = STONE ? [SLATE_W, SLATE_H, 0.2] : [TILE_W, TILE_H, 0.45];
+  pm.onBeforeCompile = (sh) => {
+    sh.uniforms.uTile = { value: tileTex };
+    sh.vertexShader = sh.vertexShader
+      .replace("void main() {", "varying vec3 vWP; varying vec3 vWN;\nvoid main() {")
+      .replace("#include <project_vertex>", "#include <project_vertex>\nvWP = (modelMatrix*vec4(transformed,1.0)).xyz; vWN = normalize(mat3(modelMatrix)*objectNormal);");
+    sh.fragmentShader = sh.fragmentShader
+      .replace("void main() {", `uniform sampler2D uTile; varying vec3 vWP; varying vec3 vWN;\n${GLSL_NOISE}\nvoid main() {`)
+      .replace("#include <map_fragment>", `
+{ // roof colour: the photo averaged over ~10 m (no blurry detail), as a tint for crisp modelled tiles
+  vec3 tint = textureLod(map, vMapUv, 5.0).rgb;
+  float tl = dot(tint, vec3(0.2126,0.7152,0.0722));
+  vec3 chroma = tint / max(tl, 0.004);
+  vec2 h = vWN.xz; float sl = length(h);
+  vec2 down = sl > 0.05 ? h / sl : vec2(0.0, 1.0), across = vec2(-down.y, down.x);
+  float stretch = 1.0 / max(vWN.y, 0.4);                      // distance along the slope, not on the ground
+  vec2 tuv = vec2(dot(vWP.xz, across) / ${TW.toFixed(2)}, dot(vWP.xz, down) * stretch / ${TH.toFixed(2)});
+  vec3 tile = texture2D(uTile, tuv).rgb;
+  float bt = dot(tile, vec3(0.2126,0.7152,0.0722));
+  vec3 painted = mix(tile, bt * chroma * 0.95, ${TINT.toFixed(2)});   // keep tile detail, take this roof's hue
+  diffuseColor.rgb = painted * (0.9 + 0.2 * vnoise(vWP.xz * 0.15));
+}`);
+  };
+  const pitched = new THREE.Mesh(pg, pm);
+  pitched.castShadow = pitched.receiveShadow = true;
+  return [walls, roofs, pitched];
+}
+
+function buildWater() {
+  const g = new THREE.PlaneGeometry(SIZE, SIZE, 1, 1);
+  g.rotateX(-Math.PI / 2);
+  const m = new THREE.MeshStandardMaterial({ color: 0x0f4a55, roughness: 0.08, metalness: 0.1 });
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uTime = clock.uni;
+    sh.vertexShader = sh.vertexShader.replace("void main() {", "varying vec3 vW;\nvoid main() {")
+      .replace("#include <project_vertex>", "#include <project_vertex>\nvW = (modelMatrix*vec4(transformed,1.0)).xyz;");
+    sh.fragmentShader = sh.fragmentShader
+      .replace("void main() {", `uniform float uTime; varying vec3 vW;\n${GLSL_NOISE}\nvoid main() {`)
+      .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+{ vec2 p = vW.xz*0.35; float t = uTime*0.6;
+  float nx = vnoise(p+vec2(t,0.0)) - vnoise(p*1.9-vec2(0.0,t)); float nz = vnoise(p.yx+vec2(0.0,t*0.8)) - vnoise(p*2.3+vec2(t,0.0));
+  normal = normalize(normal + (viewMatrix*vec4(nx*0.12, 0.0, nz*0.12, 0.0)).xyz); }`);
+  };
+  const w = new THREE.Mesh(g, m);
+  w.position.y = 0.05;
+  w.receiveShadow = true;
+  return w;
+}
+
+function buildBlocked(data) {
+  // 0.5 m collision grid: buildings, town walls, water, the edge of the model
+  BLK = 2;
+  const S = SIZE * BLK, c = document.createElement("canvas");
+  c.width = c.height = S;
+  const x = c.getContext("2d");
+  x.fillStyle = "#fff"; x.fillRect(0, 0, S, S);
+  x.fillStyle = "#000";
+  for (const o of [...data.buildings, ...data.walls, ...(data.landmarks || []).map((l) => ({ r: [l.footprint_local] }))]) {
+    x.beginPath();
+    for (const ring of o.r) ring.forEach(([X, Y], n) => (n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK)));
+    x.fill("evenodd");
+  }
+  const img = x.getImageData(0, 0, S, S).data;
+  blocked = new Uint8Array(S * S);
+  for (let r = 0; r < S; r++)
+    for (let q = 0; q < S; q++) {
+      const Y = SIZE - (r + 0.5) / BLK, X = (q + 0.5) / BLK;
+      blocked[r * S + q] = img[4 * (r * S + q)] < 128 || hAt(X, Y) < 0.2 || X < 3 || Y < 3 || X > SIZE - 3 || Y > SIZE - 3 ? 1 : 0;
+    }
+}
+const isBlocked = (X, Y) => {
+  const S = SIZE * BLK, q = Math.floor(X * BLK), r = Math.floor((SIZE - Y) * BLK);
+  return q < 0 || r < 0 || q >= S || r >= S || blocked[r * S + q] === 1;
+};
+const free = (X, Y) => ![[RADIUS, 0], [-RADIUS, 0], [0, RADIUS], [0, -RADIUS], [0, 0]].some(([a, b]) => isBlocked(X + a, Y + b));
+
+// ---------------------------------------------------------------- controls
+const clock = { uni: { value: 0 }, last: performance.now() };
+// bird's-eye view: map-style controls (drag slides over the ground, scroll zooms towards the cursor,
+// right-drag or Ctrl+drag turns and tilts), from just above the roofs up to the whole town
+const orbit = new MapControls(camera, canvas);
+orbit.enabled = false;
+orbit.enableDamping = true;
+orbit.dampingFactor = 0.09;
+orbit.screenSpacePanning = false;
+orbit.zoomToCursor = true;
+orbit.maxPolarAngle = Math.PI * 0.46;
+orbit.minDistance = 14;
+orbit.maxDistance = 1800;
+const keys = new Set();
+const me = { X: 0, Y: 0, eye: 0 };
+let mode = "intro"; // intro | walk | aerial | fly (a camera move between them)
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLInputElement) return;
+  keys.add(e.code);
+  if (e.code === "KeyM") {
+    if (mode === "walk") setMode("aerial");
+    else if (mode === "aerial") landAtCentre();
+  }
+});
+addEventListener("keyup", (e) => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+
+function hint(text) {
+  const h = $("hint");
+  h.textContent = text;
+  h.hidden = !text;
+}
+
+const AERIAL_HINT = "Drag to move · scroll to zoom · right-drag or Ctrl+drag to turn · double-click to land";
+
+function setMode(m) {
+  $("intro").hidden = true;
+  $("hud").hidden = false;
+  if (m === "walk") return enterWalk();
+  // rise from where we stand to a view over the spot, facing the same way
+  if (document.pointerLockElement) document.exitPointerLock();
+  const look = new THREE.Vector3();
+  camera.getWorldDirection(look);
+  const head = flat(look);
+  const ground = new THREE.Vector3(me.X - H, hAt(me.X, me.Y), H - me.Y);
+  const to = ground.clone().addScaledVector(head, -230).setY(ground.y + 240);
+  $("cross").style.display = "none";
+  $("mode").textContent = "Walk here";
+  hint(AERIAL_HINT);
+  fly(camera.position.clone().addScaledVector(look, 20), to, ground, 1.3, enterAerial);
+}
+
+function enterWalk() {
+  mode = "walk";
+  orbit.enabled = false;
+  $("cross").style.display = "block";
+  camera.position.set(me.X - H, me.eye, H - me.Y);
+  const d = new THREE.Vector3();
+  camera.getWorldDirection(d);
+  view.yaw = Math.atan2(-d.x, -d.z); // level the view, keep the heading
+  view.pitch = 0;
+  applyView();
+  $("mode").textContent = "Bird's-eye view";
+  hint("Drag to look around · W A S D to walk · M for bird's-eye view");
+}
+
+function enterAerial() {
+  mode = "aerial";
+  orbit.enabled = true;
+  orbit.update();
+  $("mode").textContent = "Walk here";
+}
+
+const flat = (v) => { const f = new THREE.Vector3(v.x, 0, v.z); return f.lengthSq() < 1e-8 ? f.set(0, 0, -1) : f.normalize(); };
+
+// ---- camera moves: glide the eye and the point it looks at, eased, then hand over to a mode
+let flight = null;
+function fly(lookFrom, posTo, lookTo, seconds, done) {
+  mode = "fly";
+  orbit.enabled = false;
+  flight = { p0: camera.position.clone(), p1: posTo, t0: lookFrom, t1: lookTo, dur: REDUCED ? 0.01 : seconds, t: 0, done };
+}
+function advanceFlight(dt) {
+  const f = flight;
+  f.t = Math.min(1, f.t + dt / f.dur);
+  const e = f.t < 0.5 ? 4 * f.t ** 3 : 1 - (-2 * f.t + 2) ** 3 / 2; // ease in and out
+  camera.position.lerpVectors(f.p0, f.p1, e);
+  const look = new THREE.Vector3().lerpVectors(f.t0, f.t1, e);
+  camera.lookAt(look);
+  orbit.target.copy(look);
+  if (f.t >= 1) { flight = null; f.done(); }
+}
+
+// land on a spot: glide down to eye height, keep facing the way the view faces
+function landAt(X, Y) {
+  const look = new THREE.Vector3();
+  camera.getWorldDirection(look);
+  const head = flat(look);
+  placeAt(X, Y);
+  const eye = new THREE.Vector3(me.X - H, me.eye, H - me.Y);
+  hint("");
+  fly(orbit.target.clone(), eye, eye.clone().addScaledVector(head, 12), 1.5, enterWalk);
+}
+function landAtCentre() {
+  landAt(orbit.target.x + H, H - orbit.target.z);
+}
+
+// glide the bird's-eye view sideways so it looks at (X, Y), keeping height and angle
+function glideTo(X, Y, seconds = 0.7) {
+  const to = new THREE.Vector3(X - H, hAt(X, Y), H - Y);
+  const pos = camera.position.clone().add(to.clone().sub(orbit.target));
+  fly(orbit.target.clone(), pos, to, seconds, enterAerial);
+}
+// "Go to" buttons: fly the bird's-eye view to each hand-modelled landmark, seen from the south-west
+function visitLandmark(lm) {
+  const fp = lm.footprint_local;
+  let X = 0, Y = 0, ext = 0;
+  for (const [x, y] of fp) { X += x / fp.length; Y += y / fp.length; }
+  for (const [x, y] of fp) ext = Math.max(ext, Math.hypot(x - X, y - Y));
+  const d = Math.max(22, ext * 4.5), el = 0.62;                   // distance and elevation angle
+  const to = new THREE.Vector3(X - H, hAt(X, Y) + 2, H - Y);
+  const pos = to.clone().add(new THREE.Vector3(-0.6 * Math.cos(el) * d, Math.sin(el) * d, 0.8 * Math.cos(el) * d));
+  const look = new THREE.Vector3();
+  camera.getWorldDirection(look);
+  const from = mode !== "walk" ? orbit.target.clone() : camera.position.clone().addScaledVector(look, 20);
+  hint(AERIAL_HINT);
+  fly(from, pos, to, 1.6, enterAerial);
+}
+function addLandmarkButtons(list) {
+  if (!list.length) return;
+  const row = document.createElement("div");
+  row.className = "row goto";
+  row.innerHTML = "<small>Go to</small>";
+  for (const lm of list) {
+    const b = document.createElement("button");
+    b.className = "ghost";
+    b.textContent = lm.name;
+    b.onclick = () => { if (mode !== "intro") visitLandmark(lm); };
+    row.append(b);
+  }
+  $("ctrl").append(row);
+}
+function shiftView(dx, dz) {
+  orbit.target.x += dx; orbit.target.z += dz;
+  camera.position.x += dx; camera.position.z += dz;
+}
+
+// bird's-eye keyboard: W A S D / arrows slide, Q E turn, R F (or + -) zoom; speed grows with height
+function stepAerial(dt) {
+  const k = (...codes) => codes.some((c) => keys.has(c));
+  const f = k("KeyW", "ArrowUp") - k("KeyS", "ArrowDown");
+  const r = k("KeyD", "ArrowRight") - k("KeyA", "ArrowLeft");
+  const turnK = k("KeyQ") - k("KeyE");
+  const zoomK = k("KeyF", "Minus", "NumpadSubtract") - k("KeyR", "Equal", "NumpadAdd");
+  if (!(f || r || turnK || zoomK)) return;
+  const off = camera.position.clone().sub(orbit.target);
+  const dist = off.length();
+  const fast = k("ShiftLeft", "ShiftRight") ? 2.5 : 1;
+  if (f || r) {
+    const fwd = flat(off.clone().negate());
+    const sp = (Math.max(30, dist) * 0.8 * fast * dt) / Math.hypot(f, r);
+    shiftView((fwd.x * f - fwd.z * r) * sp, (fwd.z * f + fwd.x * r) * sp);
+  }
+  if (turnK) {
+    off.applyAxisAngle(new THREE.Vector3(0, 1, 0), turnK * 1.3 * dt);
+    camera.position.copy(orbit.target).add(off);
+  }
+  if (zoomK) {
+    off.setLength(THREE.MathUtils.clamp(dist * Math.exp(zoomK * 1.4 * fast * dt), orbit.minDistance, orbit.maxDistance));
+    camera.position.copy(orbit.target).add(off);
+  }
+}
+
+// keep the bird's-eye view over the model, its centre on the ground and the eye above the roofs
+function keepAerialInBounds() {
+  const t = orbit.target;
+  shiftView(THREE.MathUtils.clamp(t.x, -H, H) - t.x, THREE.MathUtils.clamp(t.z, -H, H) - t.z);
+  const dy = (hAt(t.x + H, H - t.z) - t.y) * 0.15;
+  t.y += dy; camera.position.y += dy;
+  const floor = hAt(camera.position.x + H, H - camera.position.z) + 12;
+  if (camera.position.y < floor) camera.position.y = floor;
+}
+// looking around: drag with mouse or finger; double-click captures the mouse where the browser allows it
+const view = { yaw: 0, pitch: 0, drag: null };
+function applyView() {
+  camera.rotation.order = "YXZ";
+  camera.rotation.set(view.pitch, view.yaw, 0);
+}
+function turn(dx, dy) {
+  view.yaw -= dx * 0.0032;
+  view.pitch = THREE.MathUtils.clamp(view.pitch - dy * 0.0032, -1.45, 1.45);
+  applyView();
+}
+canvas.addEventListener("pointerdown", (e) => {
+  if (mode !== "walk") return;
+  view.drag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+  canvas.setPointerCapture(e.pointerId);
+  hint("");
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (mode !== "walk") return;
+  if (document.pointerLockElement === canvas) return turn(e.movementX, e.movementY);
+  if (!view.drag || view.drag.id !== e.pointerId) return;
+  turn(e.clientX - view.drag.x, e.clientY - view.drag.y);
+  view.drag.x = e.clientX; view.drag.y = e.clientY;
+});
+const endDrag = () => { view.drag = null; };
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("dblclick", () => {
+  if (mode !== "walk" || document.pointerLockElement) return;
+  try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* not allowed here: dragging still works */ }
+});
+// on-screen arrows (touch screens) press the same keys
+for (const b of document.querySelectorAll("#pad [data-k]")) {
+  const k = b.dataset.k;
+  b.addEventListener("pointerdown", (e) => { e.preventDefault(); keys.add(k); });
+  for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => keys.delete(k));
+}
+canvas.addEventListener("dblclick", (e) => {
+  if (mode !== "aerial") return;
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera);
+  const p = ray.ray.origin.clone(), d = ray.ray.direction;
+  for (let s = 0; s < 9000; s++) {               // march the ray down to the terrain
+    p.addScaledVector(d, 1);
+    const X = p.x + H, Y = H - p.z;
+    if (X < 0 || Y < 0 || X > SIZE || Y > SIZE) continue;
+    if (p.y <= hAt(X, Y) + 0.5) { landAt(X, Y); return; }
+  }
+});
+
+function placeAt(X, Y) {
+  // nearest free spot (spiral search on the 0.5 m grid)
+  for (let r = 0; r < 120; r += 0.5)
+    for (let a = 0; a < 16; a++) {
+      const x = X + r * Math.cos((a * Math.PI) / 8), y = Y + r * Math.sin((a * Math.PI) / 8);
+      if (free(x, y)) { me.X = x; me.Y = y; me.eye = hAt(x, y) + EYE; return; }
+    }
+}
+
+function openSpot(cx, cy, span) {
+  // the most open place near (cx, cy): a square rather than a lane, and the heading with the longest view
+  let best = [cx, cy, 0];
+  const clear = (X, Y, rMax) => {
+    for (let r = 1; r <= rMax; r++)
+      for (let a = 0; a < 12; a++)
+        if (isBlocked(X + r * Math.cos((a * Math.PI) / 6), Y + r * Math.sin((a * Math.PI) / 6))) return r;
+    return rMax;
+  };
+  for (let X = cx - span; X <= cx + span; X += 3)
+    for (let Y = cy - span; Y <= cy + span; Y += 3) {
+      const c = clear(X, Y, 25);
+      if (c > best[2]) best = [X, Y, c];
+    }
+  let yaw = 0, far = 0;
+  for (let a = 0; a < 32; a++) {
+    const ang = (a * Math.PI) / 16;
+    let r = 1;
+    while (r < 300 && !isBlocked(best[0] + r * Math.cos(ang), best[1] + r * Math.sin(ang))) r += 1;
+    if (r > far) { far = r; yaw = ang; }
+  }
+  return { X: best[0], Y: best[1], yaw }; // yaw: angle from east, counter-clockwise
+}
+
+function step(dt) {
+  if (mode === "aerial") return stepAerial(dt);
+  if (mode !== "walk") return;
+  const f = (keys.has("KeyW") || keys.has("ArrowUp")) - (keys.has("KeyS") || keys.has("ArrowDown"));
+  const r = (keys.has("KeyD") || keys.has("ArrowRight")) - (keys.has("KeyA") || keys.has("ArrowLeft"));
+  if (f || r) {
+    const dir = new THREE.Vector3();
+    camera.getWorldDirection(dir);
+    const fx = dir.x, fy = -dir.z, len = Math.hypot(fx, fy) || 1;
+    const sp = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? RUN : WALK) * dt / Math.hypot(f, r);
+    const mx = ((fx * f + fy * r) / len) * sp, my = ((fy * f - fx * r) / len) * sp;
+    if (free(me.X + mx, me.Y)) me.X += mx;
+    if (free(me.X, me.Y + my)) me.Y += my;
+  }
+  const target = hAt(me.X, me.Y) + EYE;
+  me.eye += (target - me.eye) * Math.min(1, dt * 10);
+  camera.position.set(me.X - H, me.eye, H - me.Y);
+}
+
+// ---------------------------------------------------------------- minimap
+const mini = $("mini"), mctx = mini.getContext("2d");
+let miniBg = null;
+function drawMini() {
+  if (!miniBg) return;
+  const S = mini.width, k = S / SIZE;
+  mctx.drawImage(miniBg, 0, 0, S, S);
+  if (mode === "aerial" || mode === "fly") {
+    // the patch of ground in view: the four screen corners projected onto the ground plane
+    const gy = orbit.target.y, o = camera.position, pts = [];
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      const d = new THREE.Vector3(sx, sy, 0.5).unproject(camera).sub(o).normalize();
+      const t = d.y < -0.02 ? Math.min((gy - o.y) / d.y, 4000) : 4000;
+      const g = o.clone().addScaledVector(d.y < -0.02 ? d : flat(d), t);
+      pts.push([(g.x + H) * k, (H - g.z) * k]);
+    }
+    mctx.fillStyle = "rgba(255,255,255,.28)"; mctx.strokeStyle = "rgba(255,255,255,.9)"; mctx.lineWidth = 2;
+    mctx.beginPath(); pts.forEach(([x, y], i) => (i ? mctx.lineTo(x, y) : mctx.moveTo(x, y)));
+    mctx.closePath(); mctx.fill(); mctx.stroke();
+    const cx = (orbit.target.x + H) * k, cy = (H - orbit.target.z) * k;
+    mctx.fillStyle = "#c4532e"; mctx.strokeStyle = "#fff"; mctx.lineWidth = 3;
+    mctx.beginPath(); mctx.arc(cx, cy, 6, 0, Math.PI * 2); mctx.fill(); mctx.stroke();
+    return;
+  }
+  const X = me.X, Y = me.Y;
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  const ang = Math.atan2(-dir.z, dir.x);
+  const px = X * k, py = (SIZE - Y) * k;
+  mctx.fillStyle = "rgba(255,255,255,.35)";
+  mctx.beginPath(); mctx.moveTo(px, py);
+  mctx.arc(px, py, 46, -ang - 0.6, -ang + 0.6); mctx.closePath(); mctx.fill();
+  mctx.fillStyle = "#c4532e"; mctx.strokeStyle = "#fff"; mctx.lineWidth = 3;
+  mctx.beginPath(); mctx.arc(px, py, 8, 0, Math.PI * 2); mctx.fill(); mctx.stroke();
+}
+// the minimap: on foot a click jumps there; in the bird's-eye view a click glides there and a drag slides along
+const miniXY = (e) => {
+  const b = mini.getBoundingClientRect();
+  return [THREE.MathUtils.clamp(((e.clientX - b.left) / b.width) * SIZE, 0, SIZE), THREE.MathUtils.clamp(SIZE - ((e.clientY - b.top) / b.height) * SIZE, 0, SIZE)];
+};
+let miniDrag = null;
+mini.addEventListener("pointerdown", (e) => {
+  const [X, Y] = miniXY(e);
+  if (mode === "walk") { placeAt(X, Y); camera.position.set(me.X - H, me.eye, H - me.Y); return; }
+  if (mode !== "aerial") return;
+  miniDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+  mini.setPointerCapture(e.pointerId);
+  glideTo(X, Y);
+});
+mini.addEventListener("pointermove", (e) => {
+  if (!miniDrag || miniDrag.id !== e.pointerId) return;
+  if (!miniDrag.moved && Math.hypot(e.clientX - miniDrag.x, e.clientY - miniDrag.y) < 4) return;
+  miniDrag.moved = true;
+  if (flight) { flight = null; enterAerial(); }   // a real drag takes over from the glide
+  const [X, Y] = miniXY(e);
+  shiftView(X - H - orbit.target.x, H - Y - orbit.target.z);
+});
+const endMini = () => { miniDrag = null; };
+mini.addEventListener("pointerup", endMini);
+mini.addEventListener("pointercancel", endMini);
+
+// ---------------------------------------------------------------- start
+async function decodeTerrain(blob) {
+  // terrain.png: centimetres above -100 m in 16 bits (R high byte, G low byte), north row first
+  const bmp = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+  const c = document.createElement("canvas");
+  c.width = bmp.width; c.height = bmp.height;
+  const x = c.getContext("2d", { willReadFrequently: true });
+  x.drawImage(bmp, 0, 0);
+  const px = x.getImageData(0, 0, c.width, c.height).data;
+  const out = new Float32Array(N * N);
+  for (let i = 0; i < N; i++)            // i = row from the south
+    for (let j = 0; j < N; j++) {
+      const k = 4 * ((N - 1 - i) * N + j);
+      out[i * N + j] = (px[k] * 256 + px[k + 1]) / 100 - 100;
+    }
+  return out;
+}
+
+async function loadLandmarks(list) {
+  // hand-modelled buildings (IngeTrazo GLB: X along x_axis, Y along y_axis, Z up -> glTF x, y=up, z=-Y)
+  const loader = new GLTFLoader();
+  for (const lm of list) {
+    try {
+      const blob = await fetchBytes(lm.glb, "scene", 4);
+      // glTF JSON with embedded buffers; textures (if any) sit beside it as .jpg files
+      const gltf = await loader.parseAsync(await blob.text(), lm.glb.replace(/[^/]*$/, ""));
+      const root = gltf.scene;
+      root.getObjectByName("Engineer")?.removeFromParent();          // IngeTrazo's 1.7 m scale figure
+      root.traverse((o) => {
+        if (o.isMesh) {
+          o.castShadow = o.receiveShadow = true;
+          for (const m of [].concat(o.material)) {
+            if (lm.srgb_colours && !m.userData.fixed) {   // IngeTrazo writes sRGB colours where glTF expects linear ones
+              m.color.convertSRGBToLinear();
+              m.userData.fixed = true;
+            }
+            if (!m.roughnessMap) m.roughness = Math.max(m.roughness ?? 0.9, 0.75);
+            m.metalness = 0;
+            for (const t of [m.map, m.normalMap, m.roughnessMap]) if (t) t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+          }
+        }
+      });
+      const [ax, ay] = lm.x_axis, [bx, by] = lm.y_axis, [ox, oy] = lm.origin;
+      const holder = new THREE.Group();
+      holder.matrixAutoUpdate = false;
+      holder.matrix.makeBasis(new THREE.Vector3(ax, 0, -ay), new THREE.Vector3(0, 1, 0), new THREE.Vector3(-bx, 0, by))
+        .setPosition(ox - H, lm.z0, H - oy);
+      holder.add(root);
+      scene.add(holder);
+    } catch (err) {
+      console.warn(`landmark ${lm.name} not loaded`, err);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- ground cover and trees (optional files)
+const GROUND_KINDS = ["dry", "lush", "scrub", "litter", "rock"];
+async function loadGround() {
+  try {
+    const res = await fetch("data/ground.json", { cache: "no-cache" });
+    if (!res.ok) return null;
+    const desc = await res.json();
+    const loader = new THREE.TextureLoader();
+    const tex = {}, nor = {};
+    await Promise.all(GROUND_KINDS.map(async (k) => {
+      const t = await loader.loadAsync(URL.createObjectURL(await fetchBytes(desc[k].file, "ortho", 5)));   // retried: big downloads sometimes reset
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      tex[k] = t;
+      const n = await loader.loadAsync(URL.createObjectURL(await fetchBytes(desc[k].nor, "ortho", 5)));
+      n.colorSpace = THREE.NoColorSpace;
+      n.wrapS = n.wrapT = THREE.RepeatWrapping;
+      n.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      nor[k] = n;
+    }));
+    const mb = await fetchBytes("data/ground.png", "ortho", 4);
+    const mask = await loader.loadAsync(URL.createObjectURL(mb));
+    mask.colorSpace = THREE.NoColorSpace;
+    return { desc, tex, nor, mask };
+  } catch (err) {
+    console.warn("ground textures not loaded", err);
+    return null;
+  }
+}
+
+function crownGeometry(clumps) {
+  // a crown as a cluster of lumpy clumps (each its own rounded shading), inside a unit sphere;
+  // clumps = 0: one lumpy ball, for trees far away
+  const rnd = (k) => { const x = Math.sin(k * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+  const parts = [];
+  const spots = [[0, clumps ? 0.1 : 0, 0, clumps ? 0.62 : 0.95]];
+  for (let i = 0; i < clumps; i++) {
+    const a = rnd(i) * 6.283, e = -0.35 + 0.95 * rnd(i + 20), d = 0.42 + 0.12 * rnd(i + 40);
+    spots.push([Math.cos(a) * Math.cos(e) * d, Math.sin(e) * d * 0.9, Math.sin(a) * Math.cos(e) * d, 0.38 + 0.14 * rnd(i + 60)]);
+  }
+  spots.forEach(([x, y, z, r], i) => {
+    const g = new THREE.IcosahedronGeometry(1, 1);
+    const p = g.attributes.position, v = new THREE.Vector3();
+    for (let k = 0; k < p.count; k++) {
+      v.fromBufferAttribute(p, k);
+      const f = 1 + 0.12 * Math.sin(5 * v.x + i) * Math.sin(4 * v.y + 2 * i) * Math.sin(6 * v.z + 1);
+      p.setXYZ(k, x + v.x * r * f, y + v.y * r * f * 0.85, z + v.z * r * f);
+    }
+    g.deleteAttribute("uv");
+    g.computeVertexNormals();
+    // clump normals point out of the clump, bent towards out of the whole crown: soft, rounded light
+    const nrm = g.attributes.normal;
+    for (let k = 0; k < p.count; k++) {
+      v.fromBufferAttribute(p, k).normalize();
+      const n = new THREE.Vector3().fromBufferAttribute(nrm, k).lerp(v, 0.45).normalize();
+      nrm.setXYZ(k, n.x, n.y, n.z);
+    }
+    parts.push(g);
+  });
+  return mergeGeometries(parts);
+}
+
+async function loadTrees() {
+  try {
+    const res = await fetch("data/trees.json", { cache: "no-cache" });
+    if (!res.ok) return [];
+    const { t, fields } = await res.json();
+    const F = fields.length, count = t.length / F;
+    const crownGeo = crownGeometry(7), farGeo = crownGeometry(0);
+    const trunkGeo = new THREE.CylinderGeometry(0.75, 1, 1, 7, 1, true).translate(0, 0.5, 0);
+    const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, envMapIntensity: 0.35 });
+    crownMat.onBeforeCompile = (sh) => {
+      // leafy clumps: object-space noise darkens pockets; lower parts of the crown sit in its own shade
+      sh.vertexShader = sh.vertexShader.replace("void main() {", "varying vec3 vOP;\nvoid main() {\n  vOP = position;");
+      sh.fragmentShader = sh.fragmentShader
+        .replace("void main() {", `varying vec3 vOP;\n${GLSL_NOISE}\nvoid main() {`)
+        .replace("#include <color_fragment>", `#include <color_fragment>
+  { // leaves: fine noise darkens gaps between them; towards the outline, gaps open up to the sky
+    float n = 0.55*vnoise(vOP.xz*9.0 + vOP.y*6.1) + 0.3*vnoise(vOP.zy*19.0 + 4.0) + 0.15*vnoise(vOP.xy*41.0);
+    float facing = abs(dot(normalize(vNormal), normalize(vViewPosition)));
+    if (n < 0.7 * smoothstep(0.6, 0.05, facing)) discard;
+    diffuseColor.rgb *= (0.3 + 1.3*n*n) * (0.55 + 0.45*smoothstep(-0.9, 0.7, vOP.y)); }`);
+    };
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x3a3229, roughness: 1 });
+    // tiles of 120 m, so the camera skips the ones out of view; full crowns only near the eye
+    const T = 120, NEAR = 170, nt = Math.ceil(SIZE / T), tiles = Array.from({ length: nt * nt }, () => []);
+    for (let i = 0; i < count; i++) {
+      const X = t[i * F], Y = t[i * F + 1];
+      tiles[Math.min(nt - 1, Math.floor(Y / T)) * nt + Math.min(nt - 1, Math.floor(X / T))].push(i);
+    }
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0), col = new THREE.Color(), hsl = {};
+    const out = [];
+    for (const ids of tiles) {
+      if (!ids.length) continue;
+      const crowns = new THREE.InstancedMesh(crownGeo, crownMat, ids.length);
+      const far = new THREE.InstancedMesh(farGeo, crownMat, ids.length);
+      const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, ids.length);
+      // instances sit relative to the tile's centre (the LOD measures its distance from there)
+      const cX = ids.reduce((a, i) => a + t[i * F], 0) / ids.length, cY = ids.reduce((a, i) => a + t[i * F + 1], 0) / ids.length;
+      const cz = hAt(cX, cY), c = new THREE.Vector3(cX - H, cz, H - cY);
+      ids.forEach((i, n) => {
+        const [X, Y, h, r, R, G, B] = t.slice(i * F, i * F + 7);
+        const rnd = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
+        const z = hAt(X, Y) - 0.3;
+        // chestnuts and oaks: round crowns from about a quarter of the height up, top at the LiDAR height
+        const half = Math.max(0.8, (h - Math.max(1.5, h * (0.2 + 0.1 * rnd))) / 2, 0.8 * r);
+        const cy = Math.max(h - half, 1.4 + 0.75 * half);
+        const bottom = cy - half;
+        q.setFromAxisAngle(up, rnd * 6.283);
+        m.compose(p.set(X - H, z + cy, H - Y).sub(c), q, s.set(r * (0.92 + 0.16 * rnd), half, r * (1.08 - 0.16 * rnd)));
+        crowns.setMatrixAt(n, m);
+        far.setMatrixAt(n, m);
+        // the photo's colour of this crown, brightened: the photo has it in partial shade
+        col.setRGB(R / 255, G / 255, B / 255, THREE.SRGBColorSpace);
+        col.getHSL(hsl, THREE.SRGBColorSpace);
+        col.setHSL(THREE.MathUtils.clamp(hsl.h, 0.2, 0.3) + 0.02 * rnd, THREE.MathUtils.clamp(hsl.s, 0.3, 0.5), THREE.MathUtils.clamp(hsl.l * 1.7, 0.17, 0.3), THREE.SRGBColorSpace);
+        crowns.setColorAt(n, col);
+        far.setColorAt(n, col);
+        const tr = 0.07 + 0.014 * h;
+        m.compose(p.set(X - H, z, H - Y).sub(c), q, s.set(tr, bottom + half * 0.6, tr));
+        trunks.setMatrixAt(n, m);
+      });
+      for (const im of [crowns, far, trunks]) {
+        im.castShadow = im.receiveShadow = true;
+        im.computeBoundingSphere();
+      }
+      const lod = new THREE.LOD();
+      lod.addLevel(crowns, 0);
+      lod.addLevel(far, NEAR);
+      lod.position.copy(c);
+      trunks.position.copy(c);
+      out.push(lod, trunks);
+    }
+    console.log(`trees: ${count}`);
+    return out;
+  } catch (err) {
+    console.warn("trees not loaded", err);
+    return [];
+  }
+}
+
+async function loadFacades() {
+  // optional: wall textures projected from Mapillary street photos
+  try {
+    const res = await fetch("data/facades.json");
+    if (!res.ok) return null;
+    const meta = await res.json();
+    $("status").textContent = "Loading street photos…";
+    const tex = await Promise.all(meta.atlases.slice(0, MAX_ATLAS).map(async (_, k) => {
+      const blob = await fetchBytes(`data/facade_${k}.jpg`, "ortho", 6);
+      const t = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(blob));
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      return t;
+    }));
+    return { meta, tex };
+  } catch (err) {
+    console.warn("street-photo facades not loaded", err);
+    return null;
+  }
+}
+
+async function start() {
+  const [tb, sb, ob] = await Promise.all([
+    fetchBytes("data/terrain.png", "terrain"), fetchBytes("data/scene.json", "scene"), fetchBytes("data/ortho.jpg", "ortho")]);
+  $("status").textContent = `Building the ${PLACE}…`;
+  await new Promise((r) => setTimeout(r, 30));
+  const data = JSON.parse(await sb.text());
+  SIZE = data.meta.size; N = data.meta.n; H = SIZE / 2;
+  STONE = data.meta.style === "stone";
+  heights = await decodeTerrain(tb);
+  const orthoTex = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(ob));
+  orthoTex.colorSpace = THREE.SRGBColorSpace;
+  orthoTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  miniBg = await createImageBitmap(ob, { resizeWidth: 392, resizeHeight: 392 });
+
+  const facades = await loadFacades();
+  const ground = await loadGround();
+  scene.add(buildTerrain(orthoTex, buildStreetMask(data.streets, data.buildings), ground), ...buildTown(data, orthoTex, facades));
+  scene.add(...(await loadTrees()));
+  if (!STONE) scene.add(buildWater());   // the sea at Lagos; a mountain village has none
+  await loadLandmarks(data.landmarks || []);
+  buildBlocked(data);
+  const spot = openSpot(...data.meta.spawn, 90);
+  placeAt(spot.X, spot.Y);
+  setSun(Number($("sun").value));
+  camera.position.set(me.X - H, me.eye, H - me.Y);
+  view.yaw = spot.yaw - Math.PI / 2; // spot.yaw is from east, counter-clockwise; camera yaw 0 looks north
+  applyView();
+
+  $("status").textContent = "Ready.";
+  $("prog").style.width = "100%";
+  $("enter").disabled = $("aerial").disabled = false;
+  $("enter").onclick = () => setMode("walk");
+  $("aerial").onclick = () => setMode("aerial");
+  $("mode").onclick = () => { if (mode === "walk") setMode("aerial"); else if (mode === "aerial") landAtCentre(); };
+  addLandmarkButtons(data.landmarks || []);
+  let pending = 0;
+  $("sun").oninput = (e) => { cancelAnimationFrame(pending); pending = requestAnimationFrame(() => setSun(Number(e.target.value))); };
+  renderer.setAnimationLoop(frame);
+  window.lagos = { me, camera, view, orbit, scene, renderer, placeAt, hAt, landAt, glideTo, get mode() { return mode; } }; // handy from the browser console
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - clock.last) / 1000);
+  clock.last = now;
+  clock.uni.value = now / 1000;
+  step(dt);
+  if (flight) advanceFlight(dt);
+  if (mode === "aerial") { orbit.update(); keepAerialInBounds(); }
+  adaptToHeight();
+  sky.position.copy(camera.position); // the sky box travels with the eye, so high views stay inside it
+  renderer.render(scene, camera);
+  drawMini();
+}
+
+// fog, clipping planes and the sun's shadow box follow the eye's height: tight and crisp on foot,
+// wide and clear over the whole town
+let lastExt = 0;
+function adaptToHeight() {
+  const alt = Math.max(0, camera.position.y - hAt(camera.position.x + H, H - camera.position.z));
+  scene.fog.near = 120 + 4 * alt;
+  scene.fog.far = 1600 + 6 * alt;
+  const near = Math.max(0.1, alt / 400), far = 5000 + 3 * alt;
+  if (Math.abs(camera.near - near) > camera.near * 0.15 || Math.abs(camera.far - far) > 200) {
+    camera.near = near; camera.far = far;
+    camera.updateProjectionMatrix();
+  }
+  const focus = mode === "walk" ? camera.position : orbit.target;
+  const ext = Math.min(900, Math.round((140 + alt * 1.2) / 40) * 40);
+  const d = ext <= 160 ? 600 : 300 + ext * 1.2;
+  sun.target.position.set(focus.x, hAt(focus.x + H, H - focus.z), focus.z);   // on the ground, also in the mountains
+  sun.position.copy(sun.target.position).addScaledVector(sunDir, d);
+  if (ext !== lastExt) {
+    lastExt = ext;
+    const sc = sun.shadow.camera;
+    Object.assign(sc, { left: -ext, right: ext, top: ext, bottom: -ext, far: ext <= 160 ? 1500 : 2 * d });
+    sc.updateProjectionMatrix();
+    sun.shadow.bias = -0.0008 * 1500 / sc.far; // the same depth margin in metres at every size
+  }
+}
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+start().catch((err) => {
+  $("status").textContent = `Could not load the ${PLACE}: ${err.message}`;
+  console.error(err);
+});
