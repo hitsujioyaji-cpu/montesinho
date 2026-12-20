@@ -1,0 +1,50 @@
+{
+ "materials": [
+  {
+   "name": "granite_rubble",
+   "tile_m": 2.0,
+   "gain": 0.74,
+   "what": "mixed grey, ochre and rust granite rubble in lime mortar",
+   "col": "walls/granite_rubble_col.jpg",
+   "nor": "walls/granite_rubble_nor.jpg",
+   "ao_r": "walls/granite_rubble_ao_r.jpg"
+  },
+  {
+   "name": "coursed_stone",
+   "tile_m": 1.5,
+   "gain": 1.0,
+   "what": "thin split schist and granite slabs in rough courses",
+   "col": "walls/coursed_stone_col.jpg",
+   "nor": "walls/coursed_stone_nor.jpg",
+   "ao_r": "walls/coursed_stone_ao_r.jpg"
+  },
+  {
+   "name": "granite_blocks",
+   "tile_m": 2.5,
+   "gain": 0.74,
+   "what": "large irregular weathered granite blocks with packing stones",
+   "col": "walls/granite_blocks_col.jpg",
+   "nor": "walls/granite_blocks_nor.jpg",
+   "ao_r": "walls/granite_blocks_ao_r.jpg"
+  },
+  {
+   "name": "lime_render",
+   "tile_m": 2.0,
+   "gain": 0.92,
+   "what": "whitewashed lime plaster",
+   "col": "walls/lime_render_col.jpg",
+   "nor": "walls/lime_render_nor.jpg",
+   "ao_r": "walls/lime_render_ao_r.jpg"
+  },
+  {
+   "name": "dressed_granite",
+   "tile_m": 3.0,
+   "gain": 0.8,
+   "what": "hand-cut granite blocks: quoins, door and window surrounds",
+   "col": "walls/dressed_granite_col.jpg",
+   "nor": "walls/dressed_granite_nor.jpg",
+   "ao_r": "walls/dressed_granite_ao_r.jpg"
+  }
+ ],
+ "provenance": "AI-generated stand-ins, not captured data: textures made with Qwen Image 2.1 text-to-image from descriptions of a real Montesinho street photo; PBR maps estimated with Comfy Tatami (Apache-2.0). To be replaced by photos from the site visit."
+}

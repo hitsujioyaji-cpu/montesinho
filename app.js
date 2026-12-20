@@ -440,7 +440,7 @@ function pitchedTris(roof, out) {
   }
 }
 
-function buildTown(data, orthoTex, facades) {
+function buildTown(data, orthoTex, facades, wallTex) {
   const W = { p: [], n: [], uv: [], info: [], col: [], atl: [], rect: [], loc: [] }, R = { p: [], uv: [] }, P = { p: [], uv: [] };
   const rnd = (i) => { const s = Math.sin(i * 12.9898 + 4.1) * 43758.5453; return s - Math.floor(s); };
   const photos = facades && facades.meta.n === data.buildings.length ? facades.meta.pieces : {};
@@ -474,16 +474,40 @@ function buildTown(data, orthoTex, facades) {
   const atl = [...Array(MAX_ATLAS).keys()].map((k) => (facades && facades.tex[k]) || new THREE.DataTexture(new Uint8Array([200, 200, 200, 255]), 1, 1));
   atl.forEach((t) => { t.needsUpdate = true; });
   const asz = [...Array(MAX_ATLAS).keys()].map((k) => new THREE.Vector2(...((facades && facades.meta.atlases[k]) || [1, 1])));
+  const WALLTEX = STONE && wallTex;   // PBR wall materials (walls/walls.json): village sites only
   wm.onBeforeCompile = (sh) => {
     atl.forEach((t, k) => { sh.uniforms[`uF${k}`] = { value: t }; sh.uniforms[`uFS${k}`] = { value: asz[k] }; });
+    if (WALLTEX) {
+      sh.uniforms.uWC = { value: wallTex.col };
+      sh.uniforms.uWN = { value: wallTex.nor };
+      sh.uniforms.uWA = { value: wallTex.aor };
+      sh.uniforms.uWT = { value: wallTex.tiles };
+    }
     sh.vertexShader = sh.vertexShader
       .replace("void main() {", `attribute vec4 aInfo; attribute vec3 aCol; attribute float aAtl; attribute vec4 aRect; attribute float aLoc;
 flat varying vec4 vInfo; varying vec2 vF; flat varying vec3 vCol; flat varying float vAtl; flat varying vec4 vRect; varying float vLoc;
 void main() {`)
       .replace("#include <uv_vertex>", "#include <uv_vertex>\nvInfo = aInfo; vF = uv; vCol = aCol; vAtl = aAtl; vRect = aRect; vLoc = aLoc;");
     sh.fragmentShader = sh.fragmentShader
-      .replace("void main() {", `${STONE_DEF()}flat varying vec4 vInfo; varying vec2 vF; flat varying vec3 vCol; flat varying float vAtl; flat varying vec4 vRect; varying float vLoc;
+      .replace("void main() {", `${STONE_DEF()}${WALLTEX ? "#define WALLTEX 1\n" : ""}flat varying vec4 vInfo; varying vec2 vF; flat varying vec3 vCol; flat varying float vAtl; flat varying vec4 vRect; varying float vLoc;
 ${[...Array(MAX_ATLAS).keys()].map((k) => `uniform sampler2D uF${k}; uniform vec2 uFS${k};`).join("\n")}
+vec3 gWN = vec3(0.0, 0.0, 1.0);    // wall relief from the PBR normal maps (tangent space: x along, y up)
+float gWNs = 0.0;
+#ifdef WALLTEX
+precision highp sampler2DArray;
+uniform sampler2DArray uWC; uniform sampler2DArray uWN; uniform sampler2DArray uWA; uniform float uWT[5];
+// one wall material: colour (linear), ambient occlusion and roughness; adds its normal to gWN.
+// flip: the texture turned 180 degrees (hides repeats between houses), its relief turned with it.
+vec3 wallPBR(float m, vec2 uv, bool flip, out float ao, out float rough, out vec3 nt) {
+  if (flip) uv = -uv;
+  vec3 c = texture(uWC, vec3(uv, m)).rgb;
+  vec2 ar = texture(uWA, vec3(uv, m)).rg;
+  nt = texture(uWN, vec3(uv, m)).xyz * 2.0 - 1.0;
+  if (flip) nt.xy = -nt.xy;
+  ao = ar.r; rough = ar.g;
+  return c;
+}
+#endif
 vec3 facadePhoto(float a, vec2 px) {   // px in atlas pixels, y down
 ${[...Array(MAX_ATLAS).keys()].map((k) => `  if (a < ${k}.5) return texture2D(uF${k}, vec2(px.x / uFS${k}.x, 1.0 - px.y / uFS${k}.y)).rgb;`).join("\n")}
   return vec3(0.8);
@@ -508,6 +532,26 @@ ${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
     float hw0 = 6.0 + 4.0*h21(vec2(seed*17.0, 1.7));
     float house = floor(s / hw0), hs = s - house*hw0;
     float hseed = fract(seed*7.31 + house*0.6180339);
+#ifdef WALLTEX
+    // PBR wall material per house, from its seed: mostly granite rubble, then coursed schist and granite
+    // blocks, a few lime-rendered houses. UVs are metres: one texture repeat covers uWT[m] metres; each house
+    // gets its own offset, a half of them the texture turned 180 degrees, and a slight change of tone.
+    float mr = fract(hseed*5.17 + 0.31);
+    float mat = mr < 0.55 ? 0.0 : mr < 0.75 ? 1.0 : mr < 0.9 ? 2.0 : 3.0;
+    bool flip = fract(hseed*13.7) > 0.5;
+    float tm = mat < 0.5 ? uWT[0] : mat < 1.5 ? uWT[1] : mat < 2.5 ? uWT[2] : uWT[3];
+    float wao, wro; vec3 wn;
+    vec3 wc = wallPBR(mat, vec2(s, v) / tm + hseed*vec2(7.31, 3.17), flip, wao, wro, wn);
+    wc *= (0.9 + 0.2*fract(hseed*29.1)) * mix(1.0, wao, 0.85);
+    if (vCol.r >= 0.0) wc = mix(wc, lin(vCol) * (dot(wc, vec3(0.333)) / max(dot(lin(vCol), vec3(0.333)), 0.02)), 0.6);
+    col = pow(max(wc, 0.0), vec3(1.0/2.2));                 // the shader works in sRGB until lin() below
+    gWN = wn; gWNs = 1.0; fRough = wro;
+    col *= 1.0 - 0.15*smoothstep(1.0, 0.0, v);           // damp and moss near the ground
+    col = mix(col, col*vec3(0.85,0.95,0.75), 0.35*smoothstep(0.6, 0.0, v)*vnoise(vec2(s*1.3, 0.5)));
+    vec3 granite = vec3(0.50,0.47,0.42);
+    float dao, dro; vec3 dn;
+    vec3 dressed = pow(max(wallPBR(4.0, vec2(s, v) / uWT[4] + hseed*vec2(2.3, 5.1), false, dao, dro, dn) * mix(1.0, dao, 0.85), 0.0), vec3(1.0/2.2));
+#else
     // rubble: irregular stones, wider than tall, from a stretched cell pattern
     vec2 sp = vec2(s / 0.42, v / 0.22) + vec2(seed*31.0, 0.0);
     vec3 cv = cells(sp);
@@ -520,12 +564,18 @@ ${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
     col = mix(vec3(0.16,0.14,0.12), stone*(0.8 + 0.2*smoothstep(0.0, 0.06, e)), smoothstep(0.006, 0.022, e));
     col *= 1.0 - 0.15*smoothstep(1.0, 0.0, v);           // damp and moss near the ground
     col = mix(col, col*vec3(0.85,0.95,0.75), 0.35*smoothstep(0.6, 0.0, v)*vnoise(vec2(s*1.3, 0.5)));
+#endif
     // quoins: big alternating granite blocks at the ends of each house
     float qd = min(hs, hw0 - hs);
     if (kind < 1.5 && qd < 0.55 && L > 2.0) {
       float qr = floor(v / 0.4); float qw = mod(qr, 2.0) < 0.5 ? 0.55 : 0.32;
       if (qd < qw) { float qe = min(qw - qd, min(fract(v/0.4), 1.0 - fract(v/0.4))*0.4);
+#ifdef WALLTEX
+        col = mix(vec3(0.24,0.22,0.19), dressed*(0.94 + 0.12*h21(vec2(qr, hseed))), smoothstep(0.012, 0.03, qe));
+        gWN = dn; fRough = dro; }
+#else
         col = mix(vec3(0.24,0.22,0.19), granite*(0.92 + 0.12*h21(vec2(qr, hseed))), smoothstep(0.012, 0.03, qe)); }
+#endif
     }
     float span = L > hw0 ? hw0 : L;
     float nWin = kind > 1.5 ? 0.0 : floor(span / 3.8);
@@ -541,8 +591,13 @@ ${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
       if (hw > 0.0) {
         if (ax < hw + 0.16 && ly > yb - 0.16 && ly < yt + 0.18) {           // dressed granite surround
           float le = min(hw + 0.16 - ax, min(ly - (yb - 0.16), yt + 0.18 - ly));
+#ifdef WALLTEX
+          col = mix(vec3(0.3,0.28,0.25), dressed*1.05, smoothstep(0.01, 0.025, le)); gWN = dn; fRough = dro; }
+#else
           col = mix(vec3(0.3,0.28,0.25), granite*1.08, smoothstep(0.01, 0.025, le)); }
+#endif
         if (ax < hw && ly > yb && ly < yt) {
+          gWNs = 0.0;                                     // timber and glass: no stone relief
           float b3 = fract(hseed*53.0 + wi*0.21);
           vec3 wood = b3 < 0.45 ? vec3(0.26,0.15,0.08) : b3 < 0.75 ? vec3(0.44,0.13,0.08) : vec3(0.34,0.26,0.18);
           if (door) { col = wood * (0.8 + 0.25*step(0.08, fract(lx/0.14 + 0.5)));       // vertical planks
@@ -601,11 +656,21 @@ ${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
     vec3 photo = facadePhoto(vAtl, px);
     diffuseColor.rgb = photo;
     fRough = 0.85;
+    gWNs = 0.0;
     photoGlow = photo * 0.3;        // the photo already carries daylight: keep it readable in shade
   }
 }`)
       .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nroughnessFactor = fRough;")
-      .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += photoGlow;");
+      .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += photoGlow;")
+      .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+  if (gWNs > 0.0) {   // cotangent frame from the wall's metre UVs (u along the wall, v up)
+    vec3 dp1 = dFdx(-vViewPosition), dp2 = dFdy(-vViewPosition);
+    vec2 du1 = dFdx(vF), du2 = dFdy(vF);
+    vec3 d2p = cross(dp2, normal), d1p = cross(normal, dp1);
+    vec3 T = d2p*du1.x + d1p*du2.x, B = d2p*du1.y + d1p*du2.y;
+    float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+    normal = normalize(mat3(T*im, B*im, normal) * normalize(mix(vec3(0.0, 0.0, 1.0), gWN, gWNs)));
+  }`);
   };
   const walls = new THREE.Mesh(wg, wm);
   walls.castShadow = walls.receiveShadow = true;
@@ -1258,6 +1323,41 @@ async function loadTrees() {
   }
 }
 
+async function loadWalls() {
+  // optional: PBR materials for the generated village-house walls (prepare_walls.py)
+  try {
+    const res = await fetch("walls/walls.json", { cache: "no-cache" });
+    if (!res.ok) return null;
+    const desc = await res.json();
+    const mats = desc.materials;
+    async function arrayOf(key, srgb) {
+      const bmps = await Promise.all(mats.map(async (m) => createImageBitmap(await fetchBytes(m[key], "ortho", 5))));
+      const w = bmps[0].width, h = bmps[0].height;
+      const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+      const cx = cv.getContext("2d", { willReadFrequently: true });
+      const data = new Uint8Array(w * h * 4 * bmps.length);
+      bmps.forEach((b, i) => {
+        cx.setTransform(1, 0, 0, -1, 0, h);   // bottom row first: texture v runs up the wall
+        cx.drawImage(b, 0, 0, w, h);
+        data.set(cx.getImageData(0, 0, w, h).data, i * w * h * 4);
+      });
+      const t = new THREE.DataArrayTexture(data, w, h, bmps.length);
+      t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.needsUpdate = true;
+      return t;
+    }
+    const [col, nor, aor] = await Promise.all([arrayOf("col", true), arrayOf("nor", false), arrayOf("ao_r", false)]);
+    return { col, nor, aor, tiles: mats.map((m) => m.tile_m) };
+  } catch (err) {
+    console.warn("wall materials not loaded", err);
+    return null;
+  }
+}
+
 async function loadFacades() {
   // optional: wall textures projected from Mapillary street photos
   try {
@@ -1295,7 +1395,8 @@ async function start() {
 
   const facades = await loadFacades();
   const ground = await loadGround();
-  scene.add(buildTerrain(orthoTex, buildStreetMask(data.streets, data.buildings), ground), ...buildTown(data, orthoTex, facades));
+  const wallTex = STONE ? await loadWalls() : null;
+  scene.add(buildTerrain(orthoTex, buildStreetMask(data.streets, data.buildings), ground), ...buildTown(data, orthoTex, facades, wallTex));
   scene.add(...(await loadTrees()));
   if (!STONE) scene.add(buildWater());   // the sea at Lagos; a mountain village has none
   await loadLandmarks(data.landmarks || []);

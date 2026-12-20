@@ -18,6 +18,11 @@ the first visit.
   - Details visible in Wikimedia Commons photos follow those photos.
   - Details no photo shows follow the village's style and are marked as estimated in the project notes.
 - **Generated:** the other houses, from their outlines and heights, in the local style.
+- **AI-generated, not captured:** the wall materials of the generated houses (granite rubble, coursed schist,
+  granite blocks, lime render, dressed granite). They are stand-ins until photos from the site visit replace them.
+  - The textures were made with Qwen Image 2.1 text-to-image, from descriptions of a real Montesinho street photo.
+  - Their PBR maps (normal, roughness, ambient occlusion) were estimated with Comfy Tatami (Apache-2.0).
+  - Their colours were graded to the walls in a Montesinho photo.
 
 ## Credits and licences
 
@@ -25,4 +30,5 @@ the first visit.
 - © OpenStreetMap contributors, ODbL.
 - Reference photos: Wikimedia Commons contributors (CC BY / CC BY-SA). They are used as references only and are not included here.
 - Textures: Poly Haven (CC0), plus slate and stone made for this project.
+- Wall materials of the generated houses: AI-generated with Qwen Image 2.1, PBR maps by Comfy Tatami (Apache-2.0). Not captured data.
 - three.js (MIT), loaded from jsDelivr.
