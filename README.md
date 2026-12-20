@@ -17,6 +17,9 @@ the first visit.
   - Their sizes come from the LiDAR.
   - Details visible in Wikimedia Commons photos follow those photos.
   - Details no photo shows follow the village's style and are marked as estimated in the project notes.
+- **Church stone, from the project's own photographs:** the colour of the church's rubble walls and
+  dressed granite is taken from photos of the church. Their relief (normal maps) is estimated from that
+  colour, because the photos are too soft for measured relief.
 - **Generated:** the other houses, from their outlines and heights, in the local style.
 - **AI-generated, not captured:** the wall materials of the generated houses (granite rubble, coursed schist,
   granite blocks, lime render, dressed granite). They are stand-ins until photos from the site visit replace them.
