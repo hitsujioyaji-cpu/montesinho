@@ -1149,8 +1149,17 @@ async function loadLandmarks(list) {
   for (const lm of list) {
     try {
       const blob = await fetchBytes(lm.glb, "scene", 4);
-      // glTF JSON with embedded buffers; textures (if any) sit beside it as .jpg files
-      const gltf = await loader.parseAsync(await blob.text(), lm.glb.replace(/[^/]*$/, ""));
+      // glTF JSON with embedded buffers; textures (if any) sit beside it as .jpg files. Fetch them here, with
+      // fetchBytes' retries: GLTFLoader tries each image once and leaves the surface white if it fails
+      // (antivirus web shields and flaky connections drop some image downloads).
+      const base = lm.glb.replace(/[^/]*$/, "");
+      const json = JSON.parse(await blob.text());
+      await Promise.all((json.images || []).map(async (im) => {
+        if (!im.uri || im.uri.startsWith("data:")) return;
+        try { im.uri = URL.createObjectURL(await fetchBytes(base + im.uri, "scene", 5)); }
+        catch (err) { console.warn(`landmark ${lm.name}: texture ${im.uri} not loaded`, err); }
+      }));
+      const gltf = await loader.parseAsync(JSON.stringify(json), base);
       const root = gltf.scene;
       root.getObjectByName("Engineer")?.removeFromParent();          // IngeTrazo's 1.7 m scale figure
       root.traverse((o) => {
