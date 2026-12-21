@@ -46,5 +46,6 @@
    "ao_r": "walls/dressed_granite_ao_r.jpg"
   }
  ],
- "provenance": "AI-generated stand-ins, not captured data: textures made with Qwen Image 2.1 text-to-image from descriptions of a real Montesinho street photo; PBR maps estimated with Comfy Tatami (Apache-2.0). To be replaced by photos from the site visit."
+ "provenance": "AI-generated stand-ins, not captured data: textures made with Qwen Image 2.1 text-to-image from descriptions of a real Montesinho street photo; PBR maps estimated with Comfy Tatami (Apache-2.0). To be replaced by photos from the site visit.",
+ "clay_roof": "walls/clay_roof_col.jpg"
 }

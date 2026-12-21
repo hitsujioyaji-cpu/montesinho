@@ -430,18 +430,19 @@ function makeSlateTexture() {
   return t;
 }
 
-function pitchedTris(roof, out) {
+function pitchedTris(roof, out, rc) {
+  const lin = rc ? rc.map((c) => ((c / 255 + 0.055) / 1.055) ** 2.4) : [0, 0, 0];   // clay roof: its own colour in the photo
   // exported hipped roof (local X, Y, Z triples + triangle indices), turned to face up
   const v = roof.v, f = roof.f;
   for (let t = 0; t < f.length; t += 3) {
     let [a, b, c] = [f[t], f[t + 1], f[t + 2]].map((i) => [v[3 * i], v[3 * i + 1], v[3 * i + 2]]);
     if ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0) [b, c] = [c, b];
-    for (const [X, Y, Z] of [a, b, c]) { out.p.push(X - H, Z, H - Y); out.uv.push(X / SIZE, Y / SIZE); }
+    for (const [X, Y, Z] of [a, b, c]) { out.p.push(X - H, Z, H - Y); out.uv.push(X / SIZE, Y / SIZE); out.rc.push(...lin, rc ? 1 : 0); }
   }
 }
 
 function buildTown(data, orthoTex, facades, wallTex) {
-  const W = { p: [], n: [], uv: [], info: [], col: [], atl: [], rect: [], loc: [] }, R = { p: [], uv: [] }, P = { p: [], uv: [] };
+  const W = { p: [], n: [], uv: [], info: [], col: [], atl: [], rect: [], loc: [] }, R = { p: [], uv: [] }, P = { p: [], uv: [], rc: [] };
   const rnd = (i) => { const s = Math.sin(i * 12.9898 + 4.1) * 43758.5453; return s - Math.floor(s); };
   const photos = facades && facades.meta.n === data.buildings.length ? facades.meta.pieces : {};
   data.buildings.forEach((b, i) => {
@@ -451,7 +452,7 @@ function buildTown(data, orthoTex, facades, wallTex) {
     wallQuads(b.e, b.g, b.t, seed, 0, W, mine ? (pi) => mine.get(pi) : null);
     const c = b.c || [-1, -1, -1];          // facade colour sampled from street photos, if any
     for (let k = n0; k < W.p.length; k += 3) W.col.push(...c);
-    if (b.roof) pitchedTris(b.roof, P);
+    if (b.roof) pitchedTris(b.roof, P, wallTex && wallTex.clay ? b.rc : null);
     else roofTris(b.r, b.t, R);
   });
   data.walls.forEach((w, i) => {
@@ -699,20 +700,23 @@ ${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
   const pg = new THREE.BufferGeometry();
   pg.setAttribute("position", new THREE.Float32BufferAttribute(P.p, 3));
   pg.setAttribute("uv", new THREE.Float32BufferAttribute(P.uv, 2));
+  pg.setAttribute("aClay", new THREE.Float32BufferAttribute(P.rc, 4));
+  const shift = data.meta.roof_shift || [0, 0], clayTex = wallTex && wallTex.clay;   // roofs sit off their outlines in the photo
   pg.computeVertexNormals();
   const pm = new THREE.MeshStandardMaterial({ map: orthoTex, roughness: 0.75, side: THREE.DoubleSide });
   const tileTex = STONE ? makeSlateTexture() : makeTileTexture();
   const [TW, TH, TINT] = STONE ? [SLATE_W, SLATE_H, 0.2] : [TILE_W, TILE_H, 0.45];
   pm.onBeforeCompile = (sh) => {
     sh.uniforms.uTile = { value: tileTex };
+    sh.uniforms.uClay = { value: clayTex || tileTex };
     sh.vertexShader = sh.vertexShader
-      .replace("void main() {", "varying vec3 vWP; varying vec3 vWN;\nvoid main() {")
-      .replace("#include <project_vertex>", "#include <project_vertex>\nvWP = (modelMatrix*vec4(transformed,1.0)).xyz; vWN = normalize(mat3(modelMatrix)*objectNormal);");
+      .replace("void main() {", "attribute vec4 aClay; varying vec4 vClay; varying vec3 vWP; varying vec3 vWN;\nvoid main() {")
+      .replace("#include <project_vertex>", "#include <project_vertex>\nvWP = (modelMatrix*vec4(transformed,1.0)).xyz; vWN = normalize(mat3(modelMatrix)*objectNormal); vClay = aClay;");
     sh.fragmentShader = sh.fragmentShader
-      .replace("void main() {", `uniform sampler2D uTile; varying vec3 vWP; varying vec3 vWN;\n${GLSL_NOISE}\nvoid main() {`)
+      .replace("void main() {", `uniform sampler2D uTile, uClay; varying vec4 vClay; varying vec3 vWP; varying vec3 vWN;\n${GLSL_NOISE}\nvoid main() {`)
       .replace("#include <map_fragment>", `
 { // roof colour: the photo averaged over ~10 m (no blurry detail), as a tint for crisp modelled tiles
-  vec3 tint = textureLod(map, vMapUv, 5.0).rgb;
+  vec3 tint = textureLod(map, vMapUv + vec2(${(shift[0] / SIZE).toFixed(6)}, ${(shift[1] / SIZE).toFixed(6)}), 5.0).rgb;
   float tl = dot(tint, vec3(0.2126,0.7152,0.0722));
   vec3 chroma = tint / max(tl, 0.004);
   vec2 h = vWN.xz; float sl = length(h);
@@ -722,6 +726,14 @@ ${GLSL_NOISE}\nvoid main() {\nfloat fRough = 0.9;`)
   vec3 tile = texture2D(uTile, tuv).rgb;
   float bt = dot(tile, vec3(0.2126,0.7152,0.0722));
   vec3 painted = mix(tile, bt * chroma * 0.95, ${TINT.toFixed(2)});   // keep tile detail, take this roof's hue
+  if (vClay.a > 0.5) {            // old clay canal tiles, 6 m of real roof per repeat, leaning to this roof's colour
+    vec3 ct = texture2D(uClay, vec2(dot(vWP.xz, across), -dot(vWP.xz, down) * stretch) / 6.0).rgb;
+    vec3 cm = textureLod(uClay, vec2(0.5), 10.0).rgb;
+    vec3 want = vClay.rgb / max(dot(vClay.rgb, vec3(0.2126,0.7152,0.0722)), 0.004), has = cm / max(dot(cm, vec3(0.2126,0.7152,0.0722)), 0.004);
+    painted = ct * mix(vec3(1.0), want / has, 0.3);      // the aerial photo is hazy: only lean towards it
+    float pl = dot(painted, vec3(0.2126,0.7152,0.0722));
+    painted = max(mix(vec3(pl), painted, 1.45), 0.0) * vec3(0.80, 0.70, 0.62);
+  }
   diffuseColor.rgb = painted * (0.9 + 0.2 * vnoise(vWP.xz * 0.15));
 }`);
   };
@@ -1360,7 +1372,13 @@ async function loadWalls() {
       return t;
     }
     const [col, nor, aor] = await Promise.all([arrayOf("col", true), arrayOf("nor", false), arrayOf("ao_r", false)]);
-    return { col, nor, aor, tiles: mats.map((m) => m.tile_m) };
+    let clay = null;                         // old clay roof tiles, for the roofs the aerial photo shows in clay
+    if (desc.clay_roof) {
+      clay = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(await fetchBytes(desc.clay_roof, "ortho", 5)));
+      clay.wrapS = clay.wrapT = THREE.RepeatWrapping; clay.colorSpace = THREE.SRGBColorSpace;
+      clay.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    }
+    return { col, nor, aor, clay, tiles: mats.map((m) => m.tile_m) };
   } catch (err) {
     console.warn("wall materials not loaded", err);
     return null;

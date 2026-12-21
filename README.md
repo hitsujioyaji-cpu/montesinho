@@ -22,6 +22,8 @@ the first visit.
   The other church walls use matching stone from the same photo. The fine granite grain comes from a close-up of
   another Montesinho building. Relief (normal maps) is estimated from the colour.
 - **Generated:** the other houses, from their outlines and heights, in the local style.
+  - Roofs are slate, except 17 that the DGT aerial photo (or a village photo) shows in clay tile. The match is by colour
+    and by eye; old clay can look grey-brown from the air, so some clay roofs may still be shown as slate.
 - **AI-generated, not captured:** the wall materials of the generated houses (granite rubble, coursed schist,
   granite blocks, lime render, dressed granite). They are stand-ins until photos from the site visit replace them.
   - The textures were made with Qwen Image 2.1 text-to-image, from descriptions of a real Montesinho street photo.
