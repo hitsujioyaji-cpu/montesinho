@@ -31,7 +31,7 @@ the first visit.
 
 - Direção-Geral do Território: LiDAR (MDT, MDS) and OrtoSat 2023, CC BY 4.0.
 - © OpenStreetMap contributors, ODbL.
-- Reference photos: Wikimedia Commons contributors (CC BY / CC BY-SA). They are used as references only and are not included here.
+- Reference photos: Wikimedia Commons contributors (CC BY / CC BY-SA). They are used as references only, with one exception: the façade textures of house no. 2 (`casa2_*`) are straightened, retouched and colour-graded from "The lost village of Montesinho XIX" by Pedro from Maia (Porto), CC BY 2.0, https://commons.wikimedia.org/wiki/File:The_lost_village_of_Montesinho_XIX_(50804407443).jpg
 - Textures: Poly Haven (CC0), plus slate and stone made for this project.
 - Wall materials of the generated houses: AI-generated with Qwen Image 2.1, PBR maps by Comfy Tatami (Apache-2.0). Not captured data.
 - three.js (MIT), loaded from jsDelivr.
