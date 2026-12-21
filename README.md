@@ -17,9 +17,10 @@ the first visit.
   - Their sizes come from the LiDAR.
   - Details visible in Wikimedia Commons photos follow those photos.
   - Details no photo shows follow the village's style and are marked as estimated in the project notes.
-- **Church stone, from the project's own photographs:** the colour of the church's rubble walls and
-  dressed granite is taken from photos of the church. Their relief (normal maps) is estimated from that
-  colour, because the photos are too soft for measured relief.
+- **Church stone, from open photographs:** the side chapel and chancel wall show the church's own stones, placed to
+  scale from a photo. Parts the photo does not show (behind the yard wall) are filled with stones of the same wall.
+  The other church walls use matching stone from the same photo. The fine granite grain comes from a close-up of
+  another Montesinho building. Relief (normal maps) is estimated from the colour.
 - **Generated:** the other houses, from their outlines and heights, in the local style.
 - **AI-generated, not captured:** the wall materials of the generated houses (granite rubble, coursed schist,
   granite blocks, lime render, dressed granite). They are stand-ins until photos from the site visit replace them.
@@ -31,7 +32,7 @@ the first visit.
 
 - Direção-Geral do Território: LiDAR (MDT, MDS) and OrtoSat 2023, CC BY 4.0.
 - © OpenStreetMap contributors, ODbL.
-- Reference photos: Wikimedia Commons contributors (CC BY / CC BY-SA). They are used as references only, with one exception: the façade textures of house no. 2 (`casa2_*`) are straightened, retouched and colour-graded from "The lost village of Montesinho XIX" by Pedro from Maia (Porto), CC BY 2.0, https://commons.wikimedia.org/wiki/File:The_lost_village_of_Montesinho_XIX_(50804407443).jpg
+- Reference photos: Wikimedia Commons contributors (CC BY / CC BY-SA). They are used as references only, except for these textures, which are straightened, retouched and colour-graded from photos by Pedro from Maia (Porto), CC BY 2.0: the church stone (`church_south`, `church_rubble2`, `church_granite2`) from "The lost village of Montesinho XXI", https://commons.wikimedia.org/wiki/File:The_lost_village_of_Montesinho_XXI_(50806560636).jpg, and "The lost village of Montesinho XI", https://commons.wikimedia.org/wiki/File:The_lost_village_of_Montesinho_XI_(50802375798).jpg; and the façade textures of house no. 2 (`casa2_*`) are straightened, retouched and colour-graded from "The lost village of Montesinho XIX" by Pedro from Maia (Porto), CC BY 2.0, https://commons.wikimedia.org/wiki/File:The_lost_village_of_Montesinho_XIX_(50804407443).jpg
 - Textures: Poly Haven (CC0), plus slate and stone made for this project.
 - Wall materials of the generated houses: AI-generated with Qwen Image 2.1, PBR maps by Comfy Tatami (Apache-2.0). Not captured data.
 - three.js (MIT), loaded from jsDelivr.
