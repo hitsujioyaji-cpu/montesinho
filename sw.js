@@ -1,6 +1,6 @@
 // Offline copy of the walk-through. Page and code: network first, cache when offline. Data, textures and
 // libraries: cache first (filled as they are used). A new build changes VERSION and drops the old cache.
-const VERSION = "202612202324";
+const VERSION = "202612210822";
 const CACHE = `walk-${VERSION}`;
 self.addEventListener("install", (e) => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
