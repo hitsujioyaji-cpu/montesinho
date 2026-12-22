@@ -111,6 +111,32 @@ vec3 cells(vec2 p){ vec2 i=floor(p), f=fract(p); float d1=8.0, d2=8.0, id=0.0;
   return vec3(d1,d2,id); }
 `;
 
+// what the ground is at a point (metres, x east, y north): cover weights from the maps made by
+// ground_and_trees.py, with ragged, natural borders. Shared by the terrain and by the grass on it.
+const GLSL_COVER = /* glsl */ `
+uniform sampler2D uGMask, uGMask2;
+struct Cover { float dry, lush, bare, litter, gravel, scrub; };
+Cover coverAt(vec2 wp){
+  float n1 = vnoise(wp*0.55), n2 = vnoise(wp*2.1 + 9.0), n3 = vnoise(wp*6.7 + 31.0);
+  vec2 jit = (vec2(vnoise(wp*0.9), vnoise(wp*0.9 + 17.3)) - 0.5) * 2.2;
+  vec2 uv = (wp + jit) / uSize;
+  vec3 a = textureLod(uGMask, uv, 0.0).rgb; vec2 b = textureLod(uGMask2, uv, 0.0).rg;
+  float n = (0.5*n1 + 0.3*n2 + 0.2*n3 - 0.5) * 0.9;
+  Cover c;
+  c.lush = smoothstep(0.28, 0.72, a.r + n);    c.scrub = smoothstep(0.28, 0.72, a.g - n);
+  c.litter = smoothstep(0.25, 0.80, a.b + n);  c.gravel = smoothstep(0.30, 0.70, b.r - n);
+  c.bare = smoothstep(0.30, 0.75, b.g + 0.8*n + 0.35*smoothstep(0.62, 0.8, vnoise(wp*0.21 + 5.0)));  // worn spots in the dry grass
+  c.scrub *= 1.0 - 0.7*c.litter;
+  c.lush = max(c.lush, 0.45*c.litter*smoothstep(0.45, 0.7, vnoise(wp*0.33 + 40.0)));    // grass comes through the leaves
+  float s = c.lush + c.scrub + c.litter + c.gravel + c.bare;
+  if (s > 1.0) { c.lush /= s; c.scrub /= s; c.litter /= s; c.gravel /= s; c.bare /= s; s = 1.0; }
+  c.dry = 1.0 - s;
+  return c; }
+// real colours of the covers (sRGB), as the village's photos show them
+const vec3 C_DRY = vec3(0.56,0.47,0.30), C_LUSH = vec3(0.31,0.36,0.17), C_BARE = vec3(0.45,0.37,0.27),
+           C_LITTER = vec3(0.37,0.31,0.20), C_GRAVEL = vec3(0.50,0.45,0.36), C_SCRUB = vec3(0.37,0.36,0.21);
+`;
+
 // ---------------------------------------------------------------- world build
 let SIZE, N, H, heights, blocked, BLK;
 // site style from scene.json: "lagos" (whitewash, barrel tiles, sea) or "stone" (mountain village:
@@ -145,40 +171,39 @@ function buildTerrain(orthoTex, streetTex, ground) {
   const mat = new THREE.MeshStandardMaterial({ map: orthoTex, roughness: 1.0, envMapIntensity: 0.6 });
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uStreet = { value: streetTex };
+    if (STONE) sh.uniforms.uWall = { value: streetTex.userData.wall };
     sh.uniforms.uSize = { value: SIZE };
     let gdef = "";
     if (ground) {   // tiling ground textures blended by the LiDAR/photo ground-cover mask (ground_and_trees.py)
       gdef = "#define GROUND 1\n";
       sh.uniforms.uGMask = { value: ground.mask };
-      for (const k of GROUND_KINDS) {
-        sh.uniforms[`uG_${k}`] = { value: ground.tex[k] };
-        sh.uniforms[`uGN_${k}`] = { value: ground.nor[k] };
-        sh.uniforms[`uGM_${k}`] = { value: new THREE.Vector4(...ground.desc[k].mean_linear, ground.desc[k].size_m) };
-      }
+      sh.uniforms.uGMask2 = { value: ground.mask2 };
+      sh.uniforms.uGA = { value: ground.tex };
+      sh.uniforms.uGNA = { value: ground.nor };
+      sh.uniforms.uGM = { value: GROUND_KINDS.map((k) => new THREE.Vector4(...ground.desc[k].mean_linear, ground.desc[k].size_m)) };
       sh.vertexShader = sh.vertexShader.replace("void main() {", "varying float vUp; varying vec3 vWN;\nvoid main() {\n  vUp = normal.y; vWN = normal;");
     }
     sh.fragmentShader = sh.fragmentShader
-      .replace("void main() {", `${STONE_DEF()}${gdef}uniform sampler2D uStreet; uniform float uSize;\n${GLSL_NOISE}
+      .replace("void main() {", `${STONE_DEF()}${gdef}uniform sampler2D uStreet${STONE ? ", uWall" : ""}; uniform float uSize;\n${GLSL_NOISE}
 vec2 voro(vec2 p){ return cells(p).xy; }
 #ifdef GROUND
 varying float vUp; varying vec3 vWN;
-uniform sampler2D uGMask;
-${GROUND_KINDS.map((k) => `uniform sampler2D uG_${k}; uniform sampler2D uGN_${k}; uniform vec4 uGM_${k};`).join("\n")}
+uniform mediump sampler2DArray uGA, uGNA;
+uniform vec4 uGM[${GROUND_KINDS.length}];
+${GLSL_COVER}
 vec3 gN = vec3(0.0, 0.0, 1.0);   // the ground's tangent-space normal (x east, y north), used in the normal pass
-float gNs = 0.0;                  // how much of it to apply (none on the lanes)
-const mat2 GR = mat2(0.8, -0.6, 0.6, 0.8);
-// one PBR ground texture at its real size, plus a second rotated sample at another scale mixed in by
-// broad noise (hides the repeat). Colour comes back as a ratio to the texture's mean (it multiplies the
-// aerial photo's broad colour); the normal is added to gN, weighted.
-vec3 gpbr(sampler2D t, sampler2D tn, vec4 m, vec2 wp, float s, float w){
-  vec2 uv = wp / m.w;
-  vec2 uv2 = GR * uv * 0.61 + 0.37;
-  vec3 a = mix(texture2D(t, uv).rgb, texture2D(t, uv2).rgb, s) / m.rgb;
-  vec3 na = texture2D(tn, uv).xyz * 2.0 - 1.0;
-  vec3 nb = texture2D(tn, uv2).xyz * 2.0 - 1.0;
-  nb.xy = transpose(GR) * nb.xy;            // the rotated sample's relief, turned back
-  gN += w * mix(na, nb, s);
-  return a;
+float gNs = 0.0;                  // how much of it to apply
+// one ground texture at its real size without a visible repeat: broad noise picks between shifted copies
+// of the texture, and the change-over follows its own light and dark. Returns the colour as a ratio to the
+// texture's mean; n gets the normal.
+vec3 gtex(int l, vec2 wp, vec2 wx, vec2 wy, out vec3 n){
+  vec4 m = uGM[l]; vec2 uv = wp / m.w, dx = wx / m.w, dy = wy / m.w;
+  float k = 8.0 * vnoise(wp / (m.w * 1.7) + float(l) * 7.0), i = floor(k), f = k - i;
+  vec2 oa = fract(sin(vec2(3.1, 7.3) * (i + 1.0)) * 43.7), ob = fract(sin(vec2(3.1, 7.3) * (i + 2.0)) * 43.7);
+  vec3 a = textureGrad(uGA, vec3(uv + oa, float(l)), dx, dy).rgb, b = textureGrad(uGA, vec3(uv + ob, float(l)), dx, dy).rgb;
+  float t = smoothstep(0.2, 0.8, f - 0.3 * dot(a - b, vec3(1.0)));
+  n = mix(textureGrad(uGNA, vec3(uv + oa, float(l)), dx, dy).xyz, textureGrad(uGNA, vec3(uv + ob, float(l)), dx, dy).xyz, t) * 2.0 - 1.0;
+  return mix(a, b, t) / m.rgb;
 }
 #endif
 void main() {`)
@@ -190,30 +215,30 @@ void main() {`)
   float lum = dot(base, vec3(0.2126,0.7152,0.0722));
   base = base / max(lum, 0.004) * mix(lum, 0.22, 0.6);
 #ifdef GROUND
-  { // the cover map is 1 m per pixel: jitter where it is read, so its cells don't show as squares
-    vec2 jit = (vec2(vnoise(wp * 0.9), vnoise(wp * 0.9 + 17.3)) - 0.5) * 1.4 / uSize;
-    vec3 w = texture2D(uGMask, vMapUv + jit).rgb;
-    float dry = max(0.0, 1.0 - w.r - w.g - w.b);
-    float s = smoothstep(0.3, 0.7, vnoise(wp * 0.045));
-    float rock = smoothstep(0.80, 0.62, vUp + 0.12 * (vnoise(wp * 0.35) - 0.5));
-    float soil = 1.0 - rock;
-    vec3 d = gpbr(uG_dry, uGN_dry, uGM_dry, wp, s, dry * soil) * dry
-           + gpbr(uG_lush, uGN_lush, uGM_lush, wp, s, w.r * soil) * w.r
-           + gpbr(uG_scrub, uGN_scrub, uGM_scrub, wp, s, w.g * soil) * w.g
-           + gpbr(uG_litter, uGN_litter, uGM_litter, wp, s, w.b * soil) * w.b;
-    vec3 rk = gpbr(uG_rock, uGN_rock, uGM_rock, wp, s, rock);
-    // only the photo's broad colour (about 2 m): its own pixels and the painted-out trees look smeared
-    vec3 low = texture2D(map, vMapUv, 3.0).rgb;
-    float ll = dot(low, vec3(0.2126,0.7152,0.0722));
-    low = low / max(ll, 0.004) * mix(ll, 0.22, 0.6);
-    low *= 0.93 + 0.14 * vnoise(wp * 0.02);                         // large, soft variation
-    d = mix(vec3(dot(d, vec3(0.2126,0.7152,0.0722))), d, 0.7);      // texture detail, most of its colour
-    vec3 gc = low * clamp(d, 0.0, 2.6);
-    gc = mix(vec3(dot(gc, vec3(0.2126,0.7152,0.0722))), gc, 0.7 - 0.12 * w.r);   // the photo's greens are oversaturated
-    float bl = dot(low, vec3(0.2126,0.7152,0.0722));
-    vec3 rcol = rk * uGM_rock.rgb * (bl / dot(uGM_rock.rgb, vec3(0.2126,0.7152,0.0722)));
-    base = mix(gc, rcol, rock);
-    gNs = 1.0;
+  {
+    const vec3 LW = vec3(0.2126,0.7152,0.0722);
+    Cover cv = coverAt(wp);
+    float rock = smoothstep(0.80, 0.62, vUp + 0.12 * (vnoise(wp * 0.35) - 0.5)), soil = 1.0 - rock;
+    float w[6]; w[0] = (cv.dry + 0.35*cv.scrub) * soil; w[1] = (cv.lush + 0.65*cv.scrub) * soil; w[2] = cv.bare * soil;
+    w[3] = cv.litter * soil; w[4] = rock; w[5] = cv.gravel * soil;
+    float patchy = vnoise(wp * 0.13 + 3.0), fine = vnoise(wp * 0.7 + 60.0);
+    vec3 tint[6];
+    tint[0] = lin(mix(C_DRY * 0.86, C_DRY * 1.08, patchy)) ;
+    tint[1] = lin(mix(mix(C_LUSH, C_SCRUB, cv.scrub / max(cv.lush + cv.scrub, 0.01)), C_DRY * 0.8, 0.42 * smoothstep(0.5, 0.9, 0.6*patchy + 0.4*fine)));
+    tint[2] = lin(C_BARE * (0.9 + 0.2 * patchy)); tint[3] = lin(C_LITTER * (0.88 + 0.24 * patchy));
+    tint[4] = uGM[4].rgb * 0.9; tint[5] = lin(C_GRAVEL * (0.92 + 0.14 * patchy));
+    vec3 sum = vec3(0.0), nsum = vec3(0.0); float ws = 0.0; vec2 wx = dFdx(wp), wy = dFdy(wp);
+    for (int l = 0; l < 6; l++) {
+      if (w[l] < 0.02) continue;
+      vec3 n, c = gtex(l, wp, wx, wy, n); float cl = dot(c, LW);
+      float ww = w[l] * w[l] * (0.25 + cl * cl);             // the lighter, higher parts of a texture win at a border
+      sum += ww * tint[l] * clamp(mix(vec3(cl), c, 0.65), 0.0, 2.4); nsum += ww * n; ws += ww;
+    }
+    base = sum / max(ws, 1e-4); gN = nsum / max(ws, 1e-4); gNs = 1.0;
+    // the photo adds only light and dark (furrows, paths, damp ground), never its colour
+    float ll = dot(textureLod(map, vMapUv, 2.0).rgb, LW), lb = dot(textureLod(map, vMapUv, 6.5).rgb, LW);
+    base *= clamp(pow(max(ll, 0.01) / max(lb, 0.01), 0.45), 0.72, 1.3);
+    base *= 0.9 + 0.2 * vnoise(wp * 0.02);
   }
 #else
   float dn = 0.5*vnoise(wp*1.3) + 0.5*vnoise(wp*4.7);
@@ -222,21 +247,51 @@ void main() {`)
   // calcada portuguesa: small pale limestone setts with dark joints, faded out where too small to see
   float px = max(fwidth(wp.x), fwidth(wp.y));
 #ifdef STONE
-  // granite setts and loose stones in the village lanes, set in earth
-  const float SETT = 0.24;
-  float detail = 1.0 - smoothstep(0.04, 0.11, px);
-  vec2 v = voro(wp/SETT);
-  float edge = mix(0.7, smoothstep(0.04, 0.16, v.y - v.x), detail);
-  float tone = mix(0.5, h21(floor(wp/SETT)), detail);
-  vec3 stone = lin(mix(vec3(0.30,0.29,0.27), vec3(0.47,0.45,0.41), tone));
-  vec3 cob = mix(lin(vec3(0.25,0.21,0.16)), stone, edge);
-  cob *= mix(vec3(1.0), clamp(base*3.0, 0.6, 1.2), 0.35);
-  vec3 asph = lin(vec3(0.27,0.27,0.28)) * (0.85 + 0.3*vnoise(wp*3.0));
-  asph = mix(asph, base, 0.3);
-  vec3 earth = mix(lin(vec3(0.42,0.35,0.27)), base, 0.45) * (0.85 + 0.3*vnoise(wp*2.3));
+  // granite setts, worn and uneven, with earth, grit and a little moss in the joints
+#ifdef GROUND
+  { // ragged edges: grass and grit creep in over the sides of the lanes
+    float e = 0.55*vnoise(wp*1.1 + 80.0) + 0.45*vnoise(wp*4.3 + 12.0);
+    vec2 q = (vec2(vnoise(wp*0.8 + 50.0), vnoise(wp*0.8 + 71.0)) - 0.5) * 1.2 / uSize;
+    sm = texture2D(uStreet, vMapUv + q);
+    sm.rgb = smoothstep(0.2 + 0.5*e, 0.45 + 0.5*e, sm.rgb);
+  }
+#endif
+  const float SETT = 0.125;
+  { float a = length(dFdx(wp)), b = length(dFdy(wp)); px = pow(max(a, b), 0.6) * pow(min(a, b), 0.4); }
+  float detail = 1.0 - smoothstep(0.03, 0.10, px);
+  // uneven courses of roughly square cubes: v = (rounded distance in from the joint, id)
+  vec2 sp = wp + 0.16*vec2(vnoise(wp*0.9), vnoise(wp*0.9 + 9.0)) + 0.02*vec2(vnoise(wp*9.0), vnoise(wp*9.0 + 4.0));
+  float row = floor(sp.y/SETT), cx = sp.x/(SETT*(0.95 + 0.35*h21(vec2(row, 3.0)))) + 7.0*h21(vec2(row, 8.0)), col = floor(cx);
+  vec2 cf = abs(vec2(fract(cx), fract(sp.y/SETT)) - 0.5) * 2.0; float sid = h21(vec2(col, row) + 0.7);
+  float inset = 1.0 - pow(pow(cf.x, 5.0) + pow(cf.y, 5.0), 0.2) - 0.10*sid;
+  float edge = mix(0.8, smoothstep(0.02, 0.16, inset), detail), worn = vnoise(wp*0.35 + 21.0), dirt = vnoise(wp*1.6 + 5.0);
+  float tone = mix(0.5, sid, detail);
+  vec3 stone = lin(mix(vec3(0.38,0.35,0.30), vec3(0.55,0.515,0.45), 0.75*tone + 0.25*worn));
+  stone *= 0.86 + 0.28*(0.6*vnoise(wp*0.7 + 15.0) + 0.4*vnoise(wp*2.9 + 27.0));
+  stone *= 1.0 + 0.22*detail*(vnoise(wp*38.0) - 0.5);
+  // moss and grass fill the joints, thickest along the edges where nobody walks, in patches elsewhere
+  float mid = textureLod(uStreet, vMapUv, 3.0).r;
+  float moss = clamp(smoothstep(0.95, 0.45, mid) * (0.35 + 0.9*vnoise(wp*1.9 + 33.0)) + 0.7*smoothstep(0.5, 0.85, 0.55*worn + 0.45*dirt) - 0.12, 0.0, 1.0);
+  float foot = smoothstep(0.03, 0.42, texture2D(uWall, vMapUv + 0.5*(vec2(vnoise(wp*1.7), vnoise(wp*1.7 + 40.0)) - 0.5)/uSize).r);
+  moss = clamp(moss + foot * (0.35 + 0.9*vnoise(wp*1.3 + 60.0)), 0.0, 1.0);
+  edge = mix(0.8 - 0.35*moss, smoothstep(0.02 + 0.06*moss*vnoise(wp*7.0), 0.15 + 0.30*moss*vnoise(wp*7.0), inset), detail);
+  vec3 joint = lin(mix(vec3(0.27,0.23,0.17), vec3(0.23,0.25,0.12), moss));
+  vec3 cob = mix(joint, stone, edge);
+  // thick moss and grass over the setts at the foot of the walls
+  cob = mix(cob, lin(mix(vec3(0.27,0.29,0.13), vec3(0.38,0.37,0.20), vnoise(wp*6.0))) * (0.75 + 0.5*vnoise(wp*31.0)), 0.8*smoothstep(0.62, 1.0, foot*(0.55 + 0.75*vnoise(wp*2.3 + 7.0)) + 0.25*(1.0 - edge)*moss));
+  cob = mix(cob, lin(vec3(0.46,0.41,0.33)) * (0.9 + 0.2*dirt), 0.4*smoothstep(0.6, 0.9, 0.6*dirt + 0.4*worn));  // grit swept over them
+  vec3 asph = lin(vec3(0.45,0.42,0.37)) * (0.88 + 0.12*dirt + 0.25*(vnoise(wp*26.0) - 0.5)*detail + 0.14*worn);   // old pale tar and grit
+  vec3 earth = lin(vec3(0.52,0.44,0.33)) * (0.82 + 0.22*dirt + 0.22*(vnoise(wp*19.0) - 0.5) + 0.1*worn);
+  earth = mix(earth, base, 0.3);
   diffuseColor.rgb = mix(mix(mix(base, earth, sm.b), cob, sm.r), asph, sm.g);
 #ifdef GROUND
-  gNs *= 1.0 - clamp(sm.r + sm.g + sm.b, 0.0, 1.0);   // no ground relief on the lanes
+  { // relief: rounded tops on the setts, grain on earth and tar
+    float onS = sm.r * (1.0 - sm.g), hh = (smoothstep(0.0, 0.35, inset) * 0.010 + 0.004*sid) * detail;
+    vec3 P = vec3(wp, 0.0); vec2 hx = vec2(dFdx(hh), dFdy(hh)), px1 = dFdx(wp), py1 = dFdy(wp);
+    float det = px1.x*py1.y - px1.y*py1.x; vec2 gr = abs(det) > 1e-12 ? vec2(hx.x*py1.y - hx.y*px1.y, hx.y*px1.x - hx.x*py1.x) / det : vec2(0.0);
+    gN = mix(gN, normalize(vec3(-clamp(gr, -1.2, 1.2), 1.0)), clamp(onS, 0.0, 1.0));
+    gNs *= 1.0 - 0.6*clamp(sm.g + sm.b, 0.0, 1.0);
+  }
 #endif
 #else
   float detail = 1.0 - smoothstep(0.02, 0.06, px);
@@ -268,7 +323,7 @@ void main() {`)
   return mesh;
 }
 
-function buildStreetMask(streets, buildings) {
+function buildStreetMask(streets, buildings, pavedArea, ground, squares) {
   const S = 3072, k = S / SIZE;
   const c = document.createElement("canvas");
   c.width = c.height = S;
@@ -277,7 +332,7 @@ function buildStreetMask(streets, buildings) {
   x.lineCap = x.lineJoin = "round";
   // the lanes between houses are paved even where OSM has no street: pave a band round every building
   // (4 m in a town, 2.5 m of setts in a village)
-  x.strokeStyle = "#ff0000"; x.lineWidth = (STONE ? 5 : 8) * k;
+  x.strokeStyle = "#ff0000"; x.lineWidth = (STONE ? (pavedArea ? 3 : 5) : 8) * k;
   for (const b of buildings) {
     x.beginPath();
     b.r[0].forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k)));
@@ -305,8 +360,51 @@ function buildStreetMask(streets, buildings) {
       if (s.w === 0) x.fill();
       else { x.lineWidth = s.w * k; x.stroke(); }
     }
+  if (pavedArea) {
+    // inside the village everything paved is granite setts (every street photo shows them): the through road,
+    // the squares and the swept yards, which the aerial photo shows as pale ground (ground2.png, red)
+    x.save();
+    x.beginPath();
+    pavedArea.forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k)));
+    x.closePath(); x.clip();
+    x.globalCompositeOperation = "source-over";
+    x.strokeStyle = x.fillStyle = "#ff0000";
+    for (const r of squares || []) {        // squares seen paved in photos
+      x.beginPath(); r.forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k))); x.fill();
+    }
+    for (const s of streets) {
+      if (earth.has(s.k) || s.w === 0) continue;
+      x.beginPath(); x.lineWidth = s.w * k;
+      s.p.forEach(([X, Y], n) => (n ? x.lineTo(X * k, (SIZE - Y) * k) : x.moveTo(X * k, (SIZE - Y) * k)));
+      x.stroke();
+    }
+    if (ground) {
+      const q = document.createElement("canvas"), n = ground.mask2.image.width;
+      q.width = q.height = n;
+      const y = q.getContext("2d");
+      y.drawImage(ground.mask2.image, 0, 0);
+      const d = y.getImageData(0, 0, n, n);
+      for (let i = 0; i < d.data.length; i += 4) { d.data[i] = Math.min(255, Math.max(0, (d.data[i] - 50) * 2.6)); d.data[i + 1] = d.data[i + 2] = 0; }
+      y.putImageData(d, 0, 0);
+      x.globalCompositeOperation = "lighter";
+      x.imageSmoothingEnabled = true;
+      x.drawImage(q, 0, 0, S, S);
+    }
+    x.restore();
+  }
   const t = new THREE.CanvasTexture(c);
   t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  if (STONE) {
+    const w = document.createElement("canvas"), n = 2048, q = n / SIZE;
+    w.width = w.height = n;
+    const y = w.getContext("2d");
+    y.fillStyle = "#000"; y.fillRect(0, 0, n, n);
+    y.filter = `blur(${0.55 * q}px)`; y.fillStyle = "#fff";
+    y.beginPath();
+    for (const b of buildings) { b.r[0].forEach(([X, Y], i) => (i ? y.lineTo(X * q, (SIZE - Y) * q) : y.moveTo(X * q, (SIZE - Y) * q))); y.closePath(); }
+    y.fill();
+    t.userData.wall = new THREE.CanvasTexture(w);
+  }
   return t;
 }
 
@@ -324,6 +422,20 @@ function wallQuads(pieces, g, t, seed, kind, out, photoOf) {
   // top and drawn as a blank party wall above it (kind 2). photoOf(piece index) gives the piece's
   // street-photo tile [atlas, x, y, w, h] (pixels) or nothing.
   const H2 = t - g;
+  // a per-building outward nudge of 0.5-3.5 cm, so coincident walls of two buildings never flicker. A corner
+  // moves along the mitre of its two walls, so that no slit of daylight opens between them.
+  const off = 0.005 + 0.03 * seed, at = new Map(), key = (X, Y) => X.toFixed(2) + "," + Y.toFixed(2);
+  for (const [X1, Y1, X2, Y2] of pieces) {
+    const l = Math.hypot(X2 - X1, Y2 - Y1);
+    if (l < 0.02) continue;
+    for (const k of [key(X1, Y1), key(X2, Y2)]) at.set(k, [...(at.get(k) || []), [(Y2 - Y1) / l, (X1 - X2) / l]]);
+  }
+  const nudge = (X, Y, n) => {
+    const a = at.get(key(X, Y));
+    if (a.length !== 2) return [n[0] * off, n[1] * off];
+    const m = off / Math.max(0.3, 1 + a[0][0] * a[1][0] + a[0][1] * a[1][1]);
+    return [(a[0][0] + a[1][0]) * m, (a[0][1] + a[1][1]) * m];
+  };
   pieces.forEach(([X1, Y1, X2, Y2, s0, L, nb], pi) => {
     const dx = X2 - X1, dy = Y2 - Y1, len = Math.hypot(dx, dy);
     if (len < 0.02) return;
@@ -333,10 +445,9 @@ function wallQuads(pieces, g, t, seed, kind, out, photoOf) {
     const nx = dy / len, nz = dx / len; // outward normal in three.js space for a counter-clockwise ring
     const bot = party ? nb : g - 1.5;
     const k = party && kind === 0 ? 2 : kind;
-    // a per-building outward nudge of 0.5-3.5 cm, so coincident walls of two buildings never flicker
-    const off = 0.005 + 0.03 * seed, ox = (dy / len) * off, oy = (-dx / len) * off;
-    const quad = [[X1 + ox - H, bot, H - Y1 - oy], [X2 + ox - H, bot, H - Y2 - oy],
-                  [X2 + ox - H, t, H - Y2 - oy], [X1 + ox - H, t, H - Y1 - oy]];
+    const n = [dy / len, -dx / len], [ox, oy] = nudge(X1, Y1, n), [px, py] = nudge(X2, Y2, n);
+    const quad = [[X1 + ox - H, bot, H - Y1 - oy], [X2 + px - H, bot, H - Y2 - py],
+                  [X2 + px - H, t, H - Y2 - py], [X1 + ox - H, t, H - Y1 - oy]];
     const uvq = [[s0, bot - g], [s0 + len, bot - g], [s0 + len, H2], [s0, H2]];
     const loc = [0, 1, 1, 0];
     for (const q of [0, 1, 2, 0, 2, 3]) {
@@ -1202,34 +1313,166 @@ async function loadLandmarks(list) {
 }
 
 // ---------------------------------------------------------------- ground cover and trees (optional files)
-const GROUND_KINDS = ["dry", "lush", "scrub", "litter", "rock"];
+const GROUND_KINDS = ["dry", "lush", "scrub", "litter", "rock", "gravel"];   // order used in the terrain shader ("scrub" = stony earth)
 async function loadGround() {
   try {
     const res = await fetch("data/ground.json", { cache: "no-cache" });
     if (!res.ok) return null;
     const desc = await res.json();
-    const loader = new THREE.TextureLoader();
-    const tex = {}, nor = {};
-    await Promise.all(GROUND_KINDS.map(async (k) => {
-      const t = await loader.loadAsync(URL.createObjectURL(await fetchBytes(desc[k].file, "ortho", 5)));   // retried: big downloads sometimes reset
-      t.colorSpace = THREE.SRGBColorSpace;
+    // all the ground textures in two texture arrays (a fragment shader may only use 16 separate textures)
+    const S = 1024;
+    const stack = async (key, colorSpace) => {
+      const px = new Uint8Array(S * S * 4 * GROUND_KINDS.length);
+      await Promise.all(GROUND_KINDS.map(async (k, l) => {
+        const bmp = await createImageBitmap(await fetchBytes(desc[k][key], "ortho", 5));   // retried: big downloads sometimes reset
+        const c = document.createElement("canvas");
+        c.width = c.height = S;
+        const x = c.getContext("2d", { willReadFrequently: true });
+        x.translate(0, S); x.scale(1, -1);             // first row at the bottom, as for ordinary textures
+        x.drawImage(bmp, 0, 0, S, S);
+        px.set(x.getImageData(0, 0, S, S).data, l * S * S * 4);
+      }));
+      const t = new THREE.DataArrayTexture(px, S, S, GROUND_KINDS.length);
+      t.colorSpace = colorSpace;
       t.wrapS = t.wrapT = THREE.RepeatWrapping;
-      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
-      tex[k] = t;
-      const n = await loader.loadAsync(URL.createObjectURL(await fetchBytes(desc[k].nor, "ortho", 5)));
-      n.colorSpace = THREE.NoColorSpace;
-      n.wrapS = n.wrapT = THREE.RepeatWrapping;
-      n.anisotropy = renderer.capabilities.getMaxAnisotropy();
-      nor[k] = n;
-    }));
-    const mb = await fetchBytes("data/ground.png", "ortho", 4);
-    const mask = await loader.loadAsync(URL.createObjectURL(mb));
-    mask.colorSpace = THREE.NoColorSpace;
-    return { desc, tex, nor, mask };
+      t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+      t.generateMipmaps = true;
+      t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      t.needsUpdate = true;
+      return t;
+    };
+    const map = async (file) => {
+      const t = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(await fetchBytes(file, "ortho", 4)));
+      t.colorSpace = THREE.NoColorSpace;
+      return t;
+    };
+    const [tex, nor, mask, mask2] = await Promise.all([stack("file", THREE.SRGBColorSpace), stack("nor", THREE.NoColorSpace),
+      map("data/ground.png"), map("data/ground2.png")]);
+    return { desc, tex, nor, mask, mask2 };
   } catch (err) {
     console.warn("ground textures not loaded", err);
     return null;
   }
+}
+
+// ---------------------------------------------------------------- grass and stones round the walker
+// A fixed set of tufts that follows the eye: the vertex shader wraps each one into a square round the
+// camera, stands it on the terrain, and makes it green grass, straw, heath or nothing from the cover maps.
+function buildUndergrowth(ground, streetTex) {
+  const rnd = (() => { let a = 12345; return () => { a = (a * 1664525 + 1013904223) >>> 0; return a / 4294967296; }; })();
+  const hTex = new THREE.DataTexture(heights, N, N, THREE.RedFormat, THREE.FloatType);
+  hTex.needsUpdate = true;
+  const bs = SIZE * BLK, free8 = new Uint8Array(bs * bs);
+  for (let k = 0; k < free8.length; k++) free8[k] = blocked[k] ? 0 : 255;
+  const bTex = new THREE.DataTexture(free8, bs, bs, THREE.RedFormat, THREE.UnsignedByteType);
+  bTex.needsUpdate = true;
+  const tuft = (blades, spread, width) => {
+    const p = [], n = [], tip = [];
+    for (let i = 0; i < blades; i++) {
+      const a = rnd() * 6.283, r = Math.sqrt(rnd()) * spread, x = Math.cos(a) * r, z = Math.sin(a) * r;
+      const f = rnd() * 6.283, h = 0.55 + 0.45 * rnd(), lean = 0.12 + 0.38 * rnd(), w = width * (0.7 + 0.6 * rnd());
+      const cx = Math.cos(f), cz = Math.sin(f), at = (t, s) => [x + cz * w * s * (1 - 0.35 * t) + cx * lean * h * t * t, h * t, z - cx * w * s * (1 - 0.35 * t) + cz * lean * h * t * t];
+      const q = [at(0, -1), at(0, 1), at(0.55, 1), at(0.55, -1), at(1, 0)];
+      for (const k of [0, 1, 2, 0, 2, 3, 3, 2, 4]) { p.push(...q[k]); n.push(cx, 0, cz); tip.push([0, 0, 0.55, 0.55, 1][k]); }
+    }
+    const g = new THREE.InstancedBufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+    g.setAttribute("normal", new THREE.Float32BufferAttribute(n, 3));
+    g.setAttribute("aTip", new THREE.Float32BufferAttribute(tip, 1));
+    return g;
+  };
+  const stone = () => {
+    const src = new THREE.IcosahedronGeometry(1, 1), P = src.attributes.position, g = new THREE.InstancedBufferGeometry();
+    for (let k = 0; k < P.count; k++) {
+      const [x, y, z] = [P.getX(k), P.getY(k), P.getZ(k)], f = 0.8 + 0.22 * Math.sin(3.1 * x + 1) * Math.sin(2.7 * z + 2) + 0.14 * Math.sin(5 * y + 3 * x);
+      P.setXYZ(k, x * f * 1.15, y * f * 0.62, z * f * 0.9);
+    }
+    src.computeVertexNormals();
+    g.setAttribute("position", P); g.setAttribute("normal", src.attributes.normal);
+    g.setAttribute("aTip", new THREE.Float32BufferAttribute(new Float32Array(P.count).fill(1), 1));
+    return g;
+  };
+  const eye = { value: new THREE.Vector2() }, shared = { uSize: { value: SIZE }, uGMask: { value: ground.mask }, uGMask2: { value: ground.mask2 },
+    uStreet: { value: streetTex }, uHgt: { value: hTex }, uFree: { value: bTex }, uWall: { value: streetTex.userData.wall }, uEye: eye, uTime: clock.uni };
+  const make = (g, count, box, isStone, size) => {
+    const o = new Float32Array(count * 2), r = new Float32Array(count * 4);
+    for (let i = 0; i < o.length; i++) o[i] = rnd();
+    for (let i = 0; i < r.length; i++) r[i] = rnd();
+    g.setAttribute("aOff", new THREE.InstancedBufferAttribute(o, 2));
+    g.setAttribute("aRnd", new THREE.InstancedBufferAttribute(r, 4));
+    g.instanceCount = count;
+    const m = new THREE.MeshStandardMaterial({ roughness: 0.95, envMapIntensity: 0.6, side: isStone ? THREE.FrontSide : THREE.DoubleSide });
+    m.customProgramCacheKey = () => "undergrowth" + isStone;
+    m.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, shared, { uBox: { value: box }, uScale: { value: size } });
+      sh.vertexShader = sh.vertexShader.replace("void main() {", `attribute vec2 aOff; attribute vec4 aRnd; attribute float aTip;
+uniform float uSize, uBox, uScale, uTime; uniform vec2 uEye; uniform sampler2D uStreet, uFree, uWall; uniform highp sampler2D uHgt;
+varying vec3 vGC;
+${GLSL_NOISE}${GLSL_COVER}
+float hgt(vec2 p){ vec2 q = clamp(p, 0.0, uSize - 0.01) * float(${N - 1}) / uSize; ivec2 i = ivec2(q); vec2 f = q - vec2(i);
+  return mix(mix(texelFetch(uHgt, i, 0).r, texelFetch(uHgt, i + ivec2(1,0), 0).r, f.x),
+             mix(texelFetch(uHgt, i + ivec2(0,1), 0).r, texelFetch(uHgt, i + ivec2(1,1), 0).r, f.x), f.y); }
+void main() {`)
+        .replace("#include <beginnormal_vertex>", `
+  vec2 wp = uEye + mod(aOff * uBox - uEye + 0.5 * uBox, uBox) - 0.5 * uBox;
+  Cover cv = coverAt(wp);
+  vec3 sm = textureLod(uStreet, wp / uSize, 0.0).rgb;
+  float lane = max(sm.r, max(sm.g, sm.b)), open = textureLod(uFree, vec2(wp.x, uSize - wp.y) / uSize, 0.0).r;
+  float inside = step(1.0, wp.x) * step(1.0, wp.y) * step(wp.x, uSize - 1.0) * step(wp.y, uSize - 1.0) * step(0.5, open);
+  float z0 = hgt(wp), steep = length(vec2(hgt(wp + vec2(0.7,0.0)) - z0, hgt(wp + vec2(0.0,0.7)) - z0)) / 0.7;
+  float fade = 1.0 - smoothstep(0.36 * uBox, 0.5 * uBox, distance(wp, uEye));
+  float ca = cos(aRnd.x * 6.283), sa = sin(aRnd.x * 6.283); mat2 rot = mat2(ca, -sa, sa, ca);
+  float clump = vnoise(wp * 0.8 + 90.0);
+${isStone ? `
+  float want = 0.25*cv.dry + 0.9*cv.bare + 0.55*cv.scrub + 0.35*cv.gravel + 0.12*cv.lush + 0.15*cv.litter + 0.7*smoothstep(0.7, 1.1, steep);
+  want *= (1.0 - 0.93 * smoothstep(0.1, 0.5, lane)) * (0.4 + 1.2 * clump);
+  float sz = uScale * (0.03 + 0.05 * aRnd.z + 0.22 * pow(aRnd.w, 9.0)) * step(aRnd.y, want) * inside * fade;
+  vec3 gscale = vec3(sz, sz * (0.7 + 0.6 * aRnd.x), sz);
+  vGC = lin(mix(vec3(0.43,0.41,0.36), vec3(0.62,0.58,0.50), fract(aRnd.w * 7.7)));
+  vGC = mix(vGC, lin(vec3(0.42,0.43,0.25)), 0.4 * step(0.6, fract(aRnd.z * 5.3)));
+  objectNormal.xz = rot * objectNormal.xz;` : `
+  float grassy = 0.75*cv.dry + 1.0*cv.lush + 0.9*cv.scrub + 0.22*cv.litter + 0.10*cv.bare + 0.05*cv.gravel;
+  grassy *= (1.0 - smoothstep(0.25, 0.75, lane)) * (1.0 - smoothstep(0.75, 1.2, steep));
+  grassy *= mix(0.35 + 1.1 * clump, 1.0, cv.lush);
+  float foot = lane * smoothstep(0.08, 0.35, textureLod(uWall, wp / uSize, 0.0).r) * smoothstep(0.35, 0.75, clump);
+  grassy = max(grassy, 0.9 * foot);
+  float kind = foot > 0.02 ? -1.0 : aRnd.z * (cv.dry + cv.lush + cv.scrub + 0.3*cv.litter + 0.001);
+  bool isL = kind < cv.lush, isS = !isL && kind < cv.lush + cv.scrub;
+  float hh = isL ? 0.09 + 0.13 * aRnd.w * (0.5 + clump) : isS ? 0.18 + 0.28 * aRnd.w : 0.10 + 0.24 * aRnd.w * (0.4 + clump);
+  hh *= step(aRnd.y, grassy) * inside * fade * mix(1.0, 0.45, smoothstep(0.05, 0.3, lane));
+  float thin = mix(0.5, 1.0, smoothstep(4.0, 22.0, distance(wp, uEye)));          // the coarse tufts are finer close by
+  vec3 gscale = vec3(step(0.001, hh) * uScale * thin, hh, step(0.001, hh) * uScale * thin);
+  vec3 cc = isL ? mix(C_LUSH * 1.02, vec3(0.42,0.46,0.22), aRnd.w) : isS ? mix(vec3(0.30,0.31,0.17), vec3(0.45,0.37,0.26), step(0.72, aRnd.w)) : mix(C_DRY * 0.92, vec3(0.72,0.62,0.41), aRnd.w);
+  if (isL && aRnd.x > 0.86) cc = C_DRY;                        // dead stalks among the green
+  vGC = lin(cc) * mix(0.55, 1.15, aTip);
+  objectNormal = normalize(vec3(rot * objectNormal.xz * 0.35, 1.0).xzy);`}
+#include <beginnormal_vertex>`.replace("#include <beginnormal_vertex>", ""))
+        .replace("#include <begin_vertex>", `vec3 transformed = position * gscale;
+  transformed.xz = rot * transformed.xz;
+  ${isStone ? "" : "transformed.xz += aTip * aTip * hh * 0.16 * vec2(sin(uTime * 1.7 + wp.x * 0.5 + wp.y * 0.3), cos(uTime * 1.3 + wp.y * 0.6));"}
+  transformed += vec3(wp.x - 0.5 * uSize, z0 - ${isStone ? "0.25 * gscale.y" : "0.015"}, 0.5 * uSize - wp.y);`);
+      // objectNormal has to exist before the code above uses it
+      sh.vertexShader = sh.vertexShader.replace("\n  vec2 wp = uEye + mod(", "\n  vec3 objectNormal = normal;\n  vec2 wp = uEye + mod(");
+      sh.fragmentShader = sh.fragmentShader.replace("void main() {", "varying vec3 vGC;\nvoid main() {")
+        .replace("#include <color_fragment>", "diffuseColor.rgb = vGC;")
+        .replace("#include <normal_fragment_begin>", `#include <normal_fragment_begin>\n${isStone ? "" : "normal = normalize(vNormal);   // both faces of a blade take the light of the ground under it"}`);
+    };
+    const mesh = new THREE.Mesh(g, m);
+    mesh.frustumCulled = false;
+    mesh.receiveShadow = true;
+    return mesh;
+  };
+  const light = matchMedia("(pointer: coarse)").matches ? 0.4 : 1;   // phones and tablets: fewer
+  const group = new THREE.Group();
+  group.add(make(tuft(7, 0.13, 0.0045), Math.round(24000 * light), 26, false, 1),      // dense and fine at your feet
+            make(tuft(6, 0.22, 0.011), Math.round(34000 * light), 90, false, 1.25),    // coarser out to 45 m
+            make(stone(), Math.round(5000 * light), 80, true, 1));
+  group.userData.update = () => {
+    const X = camera.position.x + H, Y = H - camera.position.z;
+    eye.value.set(X, Y);
+    group.visible = camera.position.y - hAt(X, Y) < 40;
+  };
+  return group;
 }
 
 function crownGeometry(clumps) {
@@ -1423,11 +1666,13 @@ async function start() {
   const facades = await loadFacades();
   const ground = await loadGround();
   const wallTex = STONE ? await loadWalls() : null;
-  scene.add(buildTerrain(orthoTex, buildStreetMask(data.streets, data.buildings), ground), ...buildTown(data, orthoTex, facades, wallTex));
+  const streetTex = buildStreetMask(data.streets, data.buildings, data.meta.paved_area, ground, data.meta.squares);
+  scene.add(buildTerrain(orthoTex, streetTex, ground), ...buildTown(data, orthoTex, facades, wallTex));
   scene.add(...(await loadTrees()));
   if (!STONE) scene.add(buildWater());   // the sea at Lagos; a mountain village has none
   await loadLandmarks(data.landmarks || []);
   buildBlocked(data);
+  if (ground) scene.add(undergrowth = buildUndergrowth(ground, streetTex));
   const spot = openSpot(...data.meta.spawn, 90);
   placeAt(spot.X, spot.Y);
   setSun(Number($("sun").value));
@@ -1445,9 +1690,10 @@ async function start() {
   let pending = 0;
   $("sun").oninput = (e) => { cancelAnimationFrame(pending); pending = requestAnimationFrame(() => setSun(Number(e.target.value))); };
   renderer.setAnimationLoop(frame);
-  window.lagos = { me, camera, view, orbit, scene, renderer, placeAt, hAt, landAt, glideTo, get mode() { return mode; } }; // handy from the browser console
+  window.lagos = { me, camera, view, orbit, scene, renderer, placeAt, hAt, landAt, glideTo, undergrowth, get mode() { return mode; } }; // handy from the browser console
 }
 
+let undergrowth = null;
 function frame(now) {
   const dt = Math.min(0.05, (now - clock.last) / 1000);
   clock.last = now;
@@ -1456,6 +1702,7 @@ function frame(now) {
   if (flight) advanceFlight(dt);
   if (mode === "aerial") { orbit.update(); keepAerialInBounds(); }
   adaptToHeight();
+  if (undergrowth) undergrowth.userData.update();
   sky.position.copy(camera.position); // the sky box travels with the eye, so high views stay inside it
   renderer.render(scene, camera);
   drawMini();

@@ -53,5 +53,16 @@
    0.1021
   ],
   "credit": "Mossy Rock by Rob Tuytel, Poly Haven, CC0 - https://polyhaven.com/a/mossy_rock\nreal-world size (mm): [3000, 3000]"
+ },
+ "gravel": {
+  "file": "ground/gravel.jpg",
+  "nor": "ground/gravel_nor.jpg",
+  "size_m": 1.0,
+  "mean_linear": [
+   0.1826,
+   0.1449,
+   0.0771
+  ],
+  "credit": "Grass Path 3 by Rob Tuytel, Poly Haven, CC0 - https://polyhaven.com/a/grass_path_3\nreal-world size (mm): [1000, 1000]"
  }
 }
