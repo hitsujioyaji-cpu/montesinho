@@ -147,6 +147,17 @@ const PLACE = document.body.dataset.place || "town";   // word used in the statu
 const STONE_DEF = () => (STONE ? "#define STONE 1\n" : "");
 // finer ground (0.25 m) where terrace walls stand, in its own rotated grid (scene.json meta.terraces)
 let fine = null;
+function digUnderFloors() {         // the same digging in the main terrain, for buildings away from the finer ground
+  const st = SIZE / (N - 1);
+  for (const lm of insides) {
+    const j0 = Math.round(lm.origin[0] / st), i0 = Math.round(lm.origin[1] / st), R = Math.ceil(25 / st);
+    for (let i = Math.max(0, i0 - R); i <= Math.min(N - 1, i0 + R); i++)
+      for (let j = Math.max(0, j0 - R); j <= Math.min(N - 1, j0 + R); j++) {
+        const [x, y] = localXY(lm, j * st, i * st);
+        if (lm.inside.dug.some(([a, b, c, d]) => x > a && x < c && y > b && y < d)) heights[i * N + j] = Math.min(heights[i * N + j], lm.z0 - 0.5);
+      }
+  }
+}
 function setFine(t) {
   if (!t) return;
   const [ox, oy] = t.origin, h = Float32Array.from(t.h_cm, (v) => v / 100 + t.z0);
@@ -1131,18 +1142,19 @@ function addLandmarkButtons(list) {
     look.firstChild.textContent = `Look inside: ${lm.name}`;
     const add = (text, fn) => { const b = document.createElement("button"); b.className = "ghost"; b.textContent = text; b.onclick = () => { if (mode !== "intro") fn(b); }; look.append(b); };
     const [cx, cy] = modelXY(lm, ...lm.inside.middle);
-    for (const k in PARTS) add(PARTS[k][0], (b) => {
+    for (const k in PARTS) { const text = lm.inside.labels?.[k] || PARTS[k]; add(text[0], (b) => {
       const p = lm.live.part[k];
       p.open = !p.open;
-      b.textContent = PARTS[k][p.open ? 1 : 0];
+      b.textContent = text[p.open ? 1 : 0];
       b.setAttribute("aria-pressed", p.open);
       const at = mode === "walk" ? [me.X, me.Y] : [orbit.target.x + H, H - orbit.target.z];
       if (p.open && Math.hypot(at[0] - cx, at[1] - cy) > 30) visitInside(lm, cx, cy);
-    });
+    }); }
     add("Walk in", () => {
+      flight = null;                    // a camera flight still under way would carry you off again
       const go = () => {
         placeAt(...modelXY(lm, ...lm.inside.stand));
-        view.yaw = Math.atan2(lm.x_axis[1], lm.x_axis[0]) - Math.PI / 2; view.pitch = 0.02;      // facing the altar
+        view.yaw = Math.atan2(lm.x_axis[1], lm.x_axis[0]) - Math.PI / 2 + (lm.inside.look || 0); view.pitch = 0.02;      // facing the altar
         camera.position.set(me.X - H, me.eye, H - me.Y);
         applyView();
       };
@@ -1153,7 +1165,7 @@ function addLandmarkButtons(list) {
   }
 }
 function visitInside(lm, X, Y) {           // from the south, high enough to see over the walls
-  const to = new THREE.Vector3(X - H, hAt(X, Y), H - Y), pos = to.clone().add(new THREE.Vector3(-3, 17, 15)), look = new THREE.Vector3();
+  const to = new THREE.Vector3(X - H, hAt(X, Y), H - Y), pos = to.clone().add(new THREE.Vector3(...(lm.inside.from || [-3, 17, 15]))), look = new THREE.Vector3();
   camera.getWorldDirection(look);
   fly(mode !== "walk" ? orbit.target.clone() : camera.position.clone().addScaledVector(look, 20), pos, to, 1.6, enterAerial);
 }
@@ -1379,6 +1391,7 @@ async function decodeTerrain(blob) {
 }
 
 // a landmark with an interior: parts named "roof|..." and "south|..." lift away, "doorl|..." and "doorr|..." swing inwards
+// (inside.labels renames a button, inside.look turns the walk-in view from local +X, inside.door.fixed: the door is not in the south part)
 const PARTS = { roof: ["Lift the roof", "Put the roof back", [0, 14, 0]], south: ["Open the south side", "Close the south side", [0, 0, 14]] };
 function openUp(lm, root) {
   const nodes = [...root.children], part = {};
@@ -1390,7 +1403,7 @@ function openUp(lm, root) {
     return g;
   };
   for (const k in PARTS) part[k] = { g: take(k), open: false, t: 0 };
-  const [l, r] = lm.inside.door.hinges;
+  const [l, r] = lm.inside.door.hinges, fixed = lm.inside.door.fixed;
   const doors = [[take("doorl", l[0], -l[1]), 1], [take("doorr", r[0], -r[1]), -1]];
   root.traverse((o) => {
     if (o.isMesh && o.material.name === "MT_Glass") { o.castShadow = false; Object.assign(o.material, { transparent: true, opacity: 0.45, depthWrite: false }); }
@@ -1409,12 +1422,12 @@ function openUp(lm, root) {
         }
       }
       const [x, y] = localXY(lm, me.X, me.Y), [dx, dy, near] = lm.inside.door.near;      // the door opens as you come up to it, or once you are inside
-      const want = mode === "walk" && (Math.hypot(x - dx, y - dy) < near || part.south.open) ? 1 : 0;
+      const want = mode === "walk" && (Math.hypot(x - dx, y - dy) < near || (part.south.open && !fixed)) ? 1 : 0;
       if (swing !== want) {
         swing = THREE.MathUtils.clamp(swing + Math.sign(want - swing) * dt / 0.9, 0, 1);
         for (const [g, s] of doors) g.rotation.y = s * swing * swing * (3 - 2 * swing) * 1.53;
       }
-      for (const [g] of doors) g.visible = part.south.t < 0.02;
+      for (const [g] of doors) g.visible = fixed || part.south.t < 0.02;
     },
   };
 }
@@ -1827,6 +1840,7 @@ async function start() {
   STONE = data.meta.style === "stone";
   heights = await decodeTerrain(tb);
   insides = (data.landmarks || []).filter((l) => l.inside);
+  digUnderFloors();
   setFine((data.meta.terraces || [])[0]);
   if (fine) sinkUnderFine();
   const orthoTex = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(ob));
