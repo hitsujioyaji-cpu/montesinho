@@ -95,6 +95,7 @@ function setSun(hour) {
   envRT = pmrem.fromScene(skyScene);
   scene.environment = envRT.texture;
   scene.environmentIntensity = 0.55;
+  hemi.userData.base = null;
   $("sunv").textContent = `${String(Math.floor(hour)).padStart(2, "0")}:${String(Math.round((hour % 1) * 60)).padStart(2, "0")}`;
 }
 
@@ -151,6 +152,11 @@ function setFine(t) {
   const [ox, oy] = t.origin, h = Float32Array.from(t.h_cm, (v) => v / 100 + t.z0);
   fine = { ...t, h, uv: (X, Y) => [((X - ox) * t.x_axis[0] + (Y - oy) * t.x_axis[1] - t.x0) / t.step, ((X - ox) * t.y_axis[0] + (Y - oy) * t.y_axis[1] - t.y0) / t.step],
     xy: (u, v) => { const a = t.x0 + u * t.step, b = t.y0 + v * t.step; return [ox + a * t.x_axis[0] + b * t.y_axis[0], oy + a * t.x_axis[1] + b * t.y_axis[1]]; } };
+  for (const lm of insides)            // the real ground is dug away under the floors (inside.dug: rectangles within the walls)
+    for (let k = 0; k < h.length; k++) {
+      const [x, y] = localXY(lm, ...fine.xy(k % t.nx, Math.floor(k / t.nx)));
+      if (lm.inside.dug.some(([a, b, c, d]) => x > a && x < c && y > b && y < d)) h[k] = Math.min(h[k], lm.z0 - 0.5);
+    }
 }
 const fineCut = (k) => {            // true where a cell crosses a terrace wall: no ground is drawn there
   const { h, zone: z, nx } = fine, c = [k, k + 1, k + nx, k + nx + 1], v = c.map((i) => h[i]);
@@ -190,7 +196,20 @@ function sinkUnderFine() {
       else { const f = fineAt(X, Y); if (f !== null) heights[Y * N + X] = Math.min(heights[Y * N + X], f - 0.05); }
     }
 }
+// buildings you can walk into (landmark "inside" in site.json): floors [x0, y0, x1, y1, height] in the building's own frame
+let insides = [];
+const localXY = (lm, X, Y) => { const a = X - lm.origin[0], b = Y - lm.origin[1]; return [a * lm.x_axis[0] + b * lm.x_axis[1], a * lm.y_axis[0] + b * lm.y_axis[1]]; };
+const modelXY = (lm, x, y) => [lm.origin[0] + x * lm.x_axis[0] + y * lm.y_axis[0], lm.origin[1] + x * lm.x_axis[1] + y * lm.y_axis[1]];
+function floorAt(X, Y) {
+  for (const lm of insides) {
+    if (Math.abs(X - lm.origin[0]) > 40 || Math.abs(Y - lm.origin[1]) > 40) continue;
+    const [x, y] = localXY(lm, X, Y);
+    for (const [a, b, c, d, z] of lm.inside.floors) if (x >= a && x <= c && y >= b && y <= d) return lm.z0 + z;
+  }
+  return null;
+}
 const hAt = (X, Y) => {
+  if (insides.length) { const z = floorAt(X, Y); if (z !== null) return z; }
   const f = fine && fineAt(X, Y);
   if (f !== null) return f;
   const j = THREE.MathUtils.clamp(X, 0, SIZE - 0.001), i = THREE.MathUtils.clamp(Y, 0, SIZE - 0.001);
@@ -935,6 +954,11 @@ function buildBlocked(data) {
     for (const ring of o.r) ring.forEach(([X, Y], n) => (n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK)));
     x.fill("evenodd");
   }
+  for (const lm of insides) {      // floors are open, furniture is not
+    const rect = ([a, b, c, d]) => { x.beginPath(); [[a, b], [c, b], [c, d], [a, d]].forEach(([u, v], n) => { const [X, Y] = modelXY(lm, u, v); n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK); }); x.fill(); };
+    x.fillStyle = "#fff"; lm.inside.floors.forEach(rect);
+    x.fillStyle = "#000"; lm.inside.solid.forEach(rect);
+  }
   if (fine) {                      // the terrace walls stop the walker (gaps in them are gates)
     x.strokeStyle = "#000"; x.lineCap = "butt";
     for (const w of fine.walls) {
@@ -1100,6 +1124,38 @@ function addLandmarkButtons(list) {
     row.append(b);
   }
   $("ctrl").append(row);
+  for (const lm of list.filter((l) => l.live)) {
+    const look = document.createElement("div");
+    look.className = "row goto";
+    look.innerHTML = "<small></small>";
+    look.firstChild.textContent = `Look inside: ${lm.name}`;
+    const add = (text, fn) => { const b = document.createElement("button"); b.className = "ghost"; b.textContent = text; b.onclick = () => { if (mode !== "intro") fn(b); }; look.append(b); };
+    const [cx, cy] = modelXY(lm, ...lm.inside.middle);
+    for (const k in PARTS) add(PARTS[k][0], (b) => {
+      const p = lm.live.part[k];
+      p.open = !p.open;
+      b.textContent = PARTS[k][p.open ? 1 : 0];
+      b.setAttribute("aria-pressed", p.open);
+      const at = mode === "walk" ? [me.X, me.Y] : [orbit.target.x + H, H - orbit.target.z];
+      if (p.open && Math.hypot(at[0] - cx, at[1] - cy) > 30) visitInside(lm, cx, cy);
+    });
+    add("Walk in", () => {
+      const go = () => {
+        placeAt(...modelXY(lm, ...lm.inside.stand));
+        view.yaw = Math.atan2(lm.x_axis[1], lm.x_axis[0]) - Math.PI / 2; view.pitch = 0.02;      // facing the altar
+        camera.position.set(me.X - H, me.eye, H - me.Y);
+        applyView();
+      };
+      if (mode !== "walk") enterWalk();
+      go();
+    });
+    $("ctrl").append(look);
+  }
+}
+function visitInside(lm, X, Y) {           // from the south, high enough to see over the walls
+  const to = new THREE.Vector3(X - H, hAt(X, Y), H - Y), pos = to.clone().add(new THREE.Vector3(-3, 17, 15)), look = new THREE.Vector3();
+  camera.getWorldDirection(look);
+  fly(mode !== "walk" ? orbit.target.clone() : camera.position.clone().addScaledVector(look, 20), pos, to, 1.6, enterAerial);
 }
 function shiftView(dx, dz) {
   orbit.target.x += dx; orbit.target.z += dz;
@@ -1322,6 +1378,47 @@ async function decodeTerrain(blob) {
   return out;
 }
 
+// a landmark with an interior: parts named "roof|..." and "south|..." lift away, "doorl|..." and "doorr|..." swing inwards
+const PARTS = { roof: ["Lift the roof", "Put the roof back", [0, 14, 0]], south: ["Open the south side", "Close the south side", [0, 0, 14]] };
+function openUp(lm, root) {
+  const nodes = [...root.children], part = {};
+  const take = (name, px = 0, pz = 0) => {
+    const g = new THREE.Group();
+    g.position.set(px, 0, pz);
+    for (const o of nodes) if (o.name.startsWith(name)) { o.position.x -= px; o.position.z -= pz; g.add(o); }
+    root.add(g);
+    return g;
+  };
+  for (const k in PARTS) part[k] = { g: take(k), open: false, t: 0 };
+  const [l, r] = lm.inside.door.hinges;
+  const doors = [[take("doorl", l[0], -l[1]), 1], [take("doorr", r[0], -r[1]), -1]];
+  root.traverse((o) => {
+    if (o.isMesh && o.material.name === "MT_Glass") { o.castShadow = false; Object.assign(o.material, { transparent: true, opacity: 0.45, depthWrite: false }); }
+  });
+  let swing = 0;
+  lm.live = {
+    part,
+    update(dt) {
+      for (const k in PARTS) {
+        const p = part[k], to = p.open ? 1 : 0;
+        if (p.t !== to) {
+          p.t = REDUCED ? to : THREE.MathUtils.clamp(p.t + Math.sign(to - p.t) * dt / 1.4, 0, 1);
+          const e = p.t * p.t * (3 - 2 * p.t);
+          p.g.position.set(...PARTS[k][2].map((v) => v * e));
+          p.g.visible = p.t < 1;
+        }
+      }
+      const [x, y] = localXY(lm, me.X, me.Y), [dx, dy, near] = lm.inside.door.near;      // the door opens as you come up to it, or once you are inside
+      const want = mode === "walk" && (Math.hypot(x - dx, y - dy) < near || part.south.open) ? 1 : 0;
+      if (swing !== want) {
+        swing = THREE.MathUtils.clamp(swing + Math.sign(want - swing) * dt / 0.9, 0, 1);
+        for (const [g, s] of doors) g.rotation.y = s * swing * swing * (3 - 2 * swing) * 1.53;
+      }
+      for (const [g] of doors) g.visible = part.south.t < 0.02;
+    },
+  };
+}
+
 async function loadLandmarks(list) {
   // hand-modelled buildings (IngeTrazo GLB: X along x_axis, Y along y_axis, Z up -> glTF x, y=up, z=-Y)
   const loader = new GLTFLoader();
@@ -1361,6 +1458,7 @@ async function loadLandmarks(list) {
       holder.matrix.makeBasis(new THREE.Vector3(ax, 0, -ay), new THREE.Vector3(0, 1, 0), new THREE.Vector3(-bx, 0, by))
         .setPosition(ox - H, lm.z0, H - oy);
       holder.add(root);
+      if (lm.inside) openUp(lm, root);
       scene.add(holder);
     } catch (err) {
       console.warn(`landmark ${lm.name} not loaded`, err);
@@ -1420,6 +1518,8 @@ function buildUndergrowth(ground, streetTex) {
   hTex.needsUpdate = true;
   const bs = SIZE * BLK, free8 = new Uint8Array(bs * bs);
   for (let k = 0; k < free8.length; k++) free8[k] = blocked[k] ? 0 : 255;
+  for (const lm of insides) for (const [a, b, c, d] of lm.inside.floors)          // nor on a building's floors
+    for (let u = a; u <= c; u += 0.2) for (let v = b; v <= d; v += 0.2) { const [X, Y] = modelXY(lm, u, v); free8[Math.floor((SIZE - Y) * BLK) * bs + Math.floor(X * BLK)] = 0; }
   if (fine) for (let k = 0; k < fine.zone.length; k++)          // no grass on paved floors (zone 4)
     if (fine.zone[k] === "4") { const [X, Y] = fine.xy(k % fine.nx, Math.floor(k / fine.nx)); free8[Math.floor((SIZE - Y) * BLK) * bs + Math.floor(X * BLK)] = 0; }
   const bTex = new THREE.DataTexture(free8, bs, bs, THREE.RedFormat, THREE.UnsignedByteType);
@@ -1726,6 +1826,7 @@ async function start() {
   SIZE = data.meta.size; N = data.meta.n; H = SIZE / 2;
   STONE = data.meta.style === "stone";
   heights = await decodeTerrain(tb);
+  insides = (data.landmarks || []).filter((l) => l.inside);
   setFine((data.meta.terraces || [])[0]);
   if (fine) sinkUnderFine();
   const orthoTex = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(ob));
@@ -1765,6 +1866,22 @@ async function start() {
   window.lagos = { me, camera, view, orbit, scene, renderer, placeAt, hAt, landAt, glideTo, undergrowth, get mode() { return mode; } }; // handy from the browser console
 }
 
+// indoors the light has bounced off limewash and wood: less of it, and warm instead of sky blue
+const indoors = { k: 0, sky: hemi.color.clone(), ground: hemi.groundColor.clone() };
+function indoorLight(dt) {
+  if (!insides.length) return;
+  const want = mode === "walk" && floorAt(me.X, me.Y) !== null && insides.some((l) => { const [x, y] = localXY(l, me.X, me.Y), [a, b, c, d] = l.inside.room; return x > a && x < c && y > b && y < d && !l.live?.part.roof.open; }) ? 1 : 0;
+  if (indoors.k === want && !want) return;
+  const u = hemi.userData;            // setSun clears u.base whenever it sets new outdoor values
+  if (!u.base) u.base = { i: hemi.intensity, e: scene.environmentIntensity };
+  indoors.k = THREE.MathUtils.clamp(indoors.k + Math.sign(want - indoors.k) * dt / 0.8, 0, 1);
+  const k = indoors.k, o = u.base;
+  hemi.color.copy(indoors.sky).lerp(WARM, k); hemi.groundColor.copy(indoors.ground).lerp(WARM2, k);
+  hemi.intensity = o.i * (1 + 2.6 * k); scene.environmentIntensity = o.e * (1 - 0.65 * k);
+  if (!k) u.base = null;
+}
+const WARM = new THREE.Color(1.0, 0.93, 0.82), WARM2 = new THREE.Color(0.62, 0.5, 0.38);
+
 let undergrowth = null;
 function frame(now) {
   const dt = Math.min(0.05, (now - clock.last) / 1000);
@@ -1773,6 +1890,8 @@ function frame(now) {
   step(dt);
   if (flight) advanceFlight(dt);
   if (mode === "aerial") { orbit.update(); keepAerialInBounds(); }
+  for (const lm of insides) lm.live?.update(dt);
+  indoorLight(dt);
   adaptToHeight();
   if (undergrowth) undergrowth.userData.update();
   sky.position.copy(camera.position); // the sky box travels with the eye, so high views stay inside it
