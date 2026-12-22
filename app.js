@@ -144,7 +144,55 @@ let SIZE, N, H, heights, blocked, BLK;
 let STONE = false;
 const PLACE = document.body.dataset.place || "town";   // word used in the status messages
 const STONE_DEF = () => (STONE ? "#define STONE 1\n" : "");
+// finer ground (0.25 m) where terrace walls stand, in its own rotated grid (scene.json meta.terraces)
+let fine = null;
+function setFine(t) {
+  if (!t) return;
+  const [ox, oy] = t.origin, h = Float32Array.from(t.h_cm, (v) => v / 100 + t.z0);
+  fine = { ...t, h, uv: (X, Y) => [((X - ox) * t.x_axis[0] + (Y - oy) * t.x_axis[1] - t.x0) / t.step, ((X - ox) * t.y_axis[0] + (Y - oy) * t.y_axis[1] - t.y0) / t.step],
+    xy: (u, v) => { const a = t.x0 + u * t.step, b = t.y0 + v * t.step; return [ox + a * t.x_axis[0] + b * t.y_axis[0], oy + a * t.x_axis[1] + b * t.y_axis[1]]; } };
+}
+const fineCut = (k) => {            // true where a cell crosses a terrace wall: no ground is drawn there
+  const { h, zone: z, nx } = fine, c = [k, k + 1, k + nx, k + nx + 1], v = c.map((i) => h[i]);
+  return c.some((i) => z[i] !== z[k]) && Math.max(...v) - Math.min(...v) > 0.6;
+};
+function fineAt(X, Y) {
+  const [u, v] = fine.uv(X, Y), { nx, ny, h } = fine;
+  if (!(u >= 0 && v >= 0 && u < nx - 1 && v < ny - 1)) return null;
+  const i = Math.floor(u), j = Math.floor(v), a = u - i, b = v - j, k = j * nx + i;
+  if (fineCut(k)) return h[k + (a > 0.5 ? 1 : 0) + (b > 0.5 ? nx : 0)];
+  return (h[k] * (1 - a) + h[k + 1] * a) * (1 - b) + (h[k + nx] * (1 - a) + h[k + nx + 1] * a) * b;
+}
+function buildFine(material) {      // draw it, and sink the coarse ground under it
+  const { nx, ny, h, xy } = fine, pos = [], uv = [], idx = [];
+  for (let j = 0, k = 0; j < ny; j++)
+    for (let i = 0; i < nx; i++, k++) {
+      const [X, Y] = xy(i, j);
+      pos.push(X - H, h[k] + 0.012, H - Y); uv.push(X / SIZE, Y / SIZE);
+      if (i < nx - 1 && j < ny - 1 && !fineCut(k)) idx.push(k, k + 1, k + nx, k + 1, k + nx + 1, k + nx);
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, material);
+  m.receiveShadow = true;
+  return m;
+}
+function sinkUnderFine() {
+  const { nx, ny, step, uv } = fine, m = 1.45 / step;
+  const c = [[0, 0], [nx, 0], [0, ny], [nx, ny]].map(([i, j]) => fine.xy(i, j)), r = (k, f) => f(...c.map((p) => p[k]));
+  for (let Y = Math.floor(r(1, Math.min)); Y <= r(1, Math.max); Y++)
+    for (let X = Math.floor(r(0, Math.min)); X <= r(0, Math.max); X++) {
+      const [u, v] = uv(X, Y);
+      if (u > m && v > m && u < nx - 1 - m && v < ny - 1 - m) heights[Y * N + X] -= 6;
+      else { const f = fineAt(X, Y); if (f !== null) heights[Y * N + X] = Math.min(heights[Y * N + X], f - 0.05); }
+    }
+}
 const hAt = (X, Y) => {
+  const f = fine && fineAt(X, Y);
+  if (f !== null) return f;
   const j = THREE.MathUtils.clamp(X, 0, SIZE - 0.001), i = THREE.MathUtils.clamp(Y, 0, SIZE - 0.001);
   const j0 = Math.floor(j), i0 = Math.floor(i), fj = j - j0, fi = i - i0, k = i0 * N + j0;
   return (heights[k] * (1 - fj) + heights[k + 1] * fj) * (1 - fi) + (heights[k + N] * (1 - fj) + heights[k + N + 1] * fj) * fi;
@@ -887,6 +935,14 @@ function buildBlocked(data) {
     for (const ring of o.r) ring.forEach(([X, Y], n) => (n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK)));
     x.fill("evenodd");
   }
+  if (fine) {                      // the terrace walls stop the walker (gaps in them are gates)
+    x.strokeStyle = "#000"; x.lineCap = "butt";
+    for (const w of fine.walls) {
+      x.beginPath(); x.lineWidth = Math.max(w.t, 0.5) * BLK;
+      w.line.forEach(([a, b], n) => { const [X, Y] = fine.xy((a - fine.x0) / fine.step, (b - fine.y0) / fine.step); n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK); });
+      x.stroke();
+    }
+  }
   const img = x.getImageData(0, 0, S, S).data;
   blocked = new Uint8Array(S * S);
   for (let r = 0; r < S; r++)
@@ -1364,6 +1420,8 @@ function buildUndergrowth(ground, streetTex) {
   hTex.needsUpdate = true;
   const bs = SIZE * BLK, free8 = new Uint8Array(bs * bs);
   for (let k = 0; k < free8.length; k++) free8[k] = blocked[k] ? 0 : 255;
+  if (fine) for (let k = 0; k < fine.zone.length; k++)          // no grass on paved floors (zone 4)
+    if (fine.zone[k] === "4") { const [X, Y] = fine.xy(k % fine.nx, Math.floor(k / fine.nx)); free8[Math.floor((SIZE - Y) * BLK) * bs + Math.floor(X * BLK)] = 0; }
   const bTex = new THREE.DataTexture(free8, bs, bs, THREE.RedFormat, THREE.UnsignedByteType);
   bTex.needsUpdate = true;
   const tuft = (blades, spread, width) => {
@@ -1394,6 +1452,11 @@ function buildUndergrowth(ground, streetTex) {
   };
   const eye = { value: new THREE.Vector2() }, shared = { uSize: { value: SIZE }, uGMask: { value: ground.mask }, uGMask2: { value: ground.mask2 },
     uStreet: { value: streetTex }, uHgt: { value: hTex }, uFree: { value: bTex }, uWall: { value: streetTex.userData.wall }, uEye: eye, uTime: clock.uni };
+  if (fine) {
+    const t = new THREE.DataTexture(fine.h, fine.nx, fine.ny, THREE.RedFormat, THREE.FloatType);
+    t.needsUpdate = true;
+    Object.assign(shared, { uFine: { value: t }, uFineO: { value: new THREE.Vector4(...fine.origin, fine.x0, fine.y0) }, uFineA: { value: new THREE.Vector4(...fine.x_axis, ...fine.y_axis) } });
+  }
   const make = (g, count, box, isStone, size) => {
     const o = new Float32Array(count * 2), r = new Float32Array(count * 4);
     for (let i = 0; i < o.length; i++) o[i] = rnd();
@@ -1409,7 +1472,12 @@ function buildUndergrowth(ground, streetTex) {
 uniform float uSize, uBox, uScale, uTime; uniform vec2 uEye; uniform sampler2D uStreet, uFree, uWall; uniform highp sampler2D uHgt;
 varying vec3 vGC;
 ${GLSL_NOISE}${GLSL_COVER}
-float hgt(vec2 p){ vec2 q = clamp(p, 0.0, uSize - 0.01) * float(${N - 1}) / uSize; ivec2 i = ivec2(q); vec2 f = q - vec2(i);
+${fine ? `uniform highp sampler2D uFine; uniform vec4 uFineO, uFineA;` : ""}
+float hgt(vec2 p){
+${fine ? `{ vec2 d = p - uFineO.xy, g = (vec2(dot(d, uFineA.xy), dot(d, uFineA.zw)) - uFineO.zw) / ${fine.step.toFixed(4)}; ivec2 s = textureSize(uFine, 0), i = ivec2(floor(g)); vec2 f = fract(g);
+  if (all(greaterThanEqual(i, ivec2(0))) && all(lessThan(i, s - 1)))
+    return mix(mix(texelFetch(uFine, i, 0).r, texelFetch(uFine, i + ivec2(1,0), 0).r, f.x), mix(texelFetch(uFine, i + ivec2(0,1), 0).r, texelFetch(uFine, i + ivec2(1,1), 0).r, f.x), f.y); }` : ""}
+  vec2 q = clamp(p, 0.0, uSize - 0.01) * float(${N - 1}) / uSize; ivec2 i = ivec2(q); vec2 f = q - vec2(i);
   return mix(mix(texelFetch(uHgt, i, 0).r, texelFetch(uHgt, i + ivec2(1,0), 0).r, f.x),
              mix(texelFetch(uHgt, i + ivec2(0,1), 0).r, texelFetch(uHgt, i + ivec2(1,1), 0).r, f.x), f.y); }
 void main() {`)
@@ -1658,6 +1726,8 @@ async function start() {
   SIZE = data.meta.size; N = data.meta.n; H = SIZE / 2;
   STONE = data.meta.style === "stone";
   heights = await decodeTerrain(tb);
+  setFine((data.meta.terraces || [])[0]);
+  if (fine) sinkUnderFine();
   const orthoTex = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(ob));
   orthoTex.colorSpace = THREE.SRGBColorSpace;
   orthoTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
@@ -1667,7 +1737,9 @@ async function start() {
   const ground = await loadGround();
   const wallTex = STONE ? await loadWalls() : null;
   const streetTex = buildStreetMask(data.streets, data.buildings, data.meta.paved_area, ground, data.meta.squares);
-  scene.add(buildTerrain(orthoTex, streetTex, ground), ...buildTown(data, orthoTex, facades, wallTex));
+  const land = buildTerrain(orthoTex, streetTex, ground);
+  scene.add(land, ...buildTown(data, orthoTex, facades, wallTex));
+  if (fine) scene.add(buildFine(land.material));
   scene.add(...(await loadTrees()));
   if (!STONE) scene.add(buildWater());   // the sea at Lagos; a mountain village has none
   await loadLandmarks(data.landmarks || []);
