@@ -960,7 +960,7 @@ function buildBlocked(data) {
   const x = c.getContext("2d");
   x.fillStyle = "#fff"; x.fillRect(0, 0, S, S);
   x.fillStyle = "#000";
-  for (const o of [...data.buildings, ...data.walls, ...(data.landmarks || []).map((l) => ({ r: [l.footprint_local] }))]) {
+  for (const o of [...data.buildings, ...data.walls, ...(data.landmarks || []).filter((l) => !l.solid).map((l) => ({ r: [l.footprint_local] }))]) {
     x.beginPath();
     for (const ring of o.r) ring.forEach(([X, Y], n) => (n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK)));
     x.fill("evenodd");
@@ -969,6 +969,9 @@ function buildBlocked(data) {
     const rect = ([a, b, c, d]) => { x.beginPath(); [[a, b], [c, b], [c, d], [a, d]].forEach(([u, v], n) => { const [X, Y] = modelXY(lm, u, v); n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK); }); x.fill(); };
     x.fillStyle = "#fff"; lm.inside.floors.forEach(rect);
     x.fillStyle = "#000"; lm.inside.solid.forEach(rect);
+  }
+  for (const lm of data.landmarks || []) for (const [a, b, c, d] of lm.solid || []) {   // open grounds (a cemetery): only these rectangles stop you
+    x.beginPath(); [[a, b], [c, b], [c, d], [a, d]].forEach(([u, v], n) => { const [X, Y] = modelXY(lm, u, v); n ? x.lineTo(X * BLK, (SIZE - Y) * BLK) : x.moveTo(X * BLK, (SIZE - Y) * BLK); }); x.fill();
   }
   if (fine) {                      // the terrace walls stop the walker (gaps in them are gates)
     x.strokeStyle = "#000"; x.lineCap = "butt";
@@ -1688,12 +1691,41 @@ function crownGeometry(clumps) {
   return mergeGeometries(parts);
 }
 
+// Trees grown in tree_workshop/, each scaled to its LiDAR height and crown radius (all sweet chestnuts for now).
+let grown = null;
+async function grownTrees(t, F, count) {
+  const { loadSpecies, plantTrees } = await import("./trees.js?v=6");
+  // each tree's likely kind (tree_kinds.json, same order as trees.json); without it, or if it is out of date, all are chestnuts
+  let kinds = null;
+  for (let tries = 4; tries && !kinds; tries--)
+    try { const res = await fetch("data/tree_kinds.json", { cache: "no-cache" }); if (!res.ok) break; kinds = await res.json(); } catch (e) { console.warn("tree kinds not loaded", e); }
+  if (kinds && kinds.k.length !== count) { console.warn("tree_kinds.json does not match trees.json"); kinds = null; }
+  const names = kinds ? [...new Set(kinds.draw)] : ["sweet_chestnut"], lists = Object.fromEntries(names.map((n) => [n, []]));
+  const all = await Promise.all(names.map((n) => loadSpecies("trees/", n + ".gltf.json", clock.uni))), species = Object.fromEntries(names.map((n, i) => [n, all[i]]));
+  const hsl = {}, clamp = THREE.MathUtils.clamp;
+  for (let i = 0; i < count; i++) {
+    const [X, Y, h, r, R, G, B] = t.slice(i * F, i * F + 7), rnd = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
+    const name = kinds ? kinds.draw[+kinds.k[i]] : names[0], { hue, sat, light } = species[name].tone;
+    const color = new THREE.Color().setRGB(R / 255, G / 255, B / 255, THREE.SRGBColorSpace);
+    color.getHSL(hsl, THREE.SRGBColorSpace);            // the photo's colour of this crown, brightened (it is in partial shade) and kept within its kind's greens
+    color.setHSL(clamp(hsl.h - 0.05, ...hue) + 0.02 * rnd, clamp(hsl.s, ...sat), clamp(hsl.l * 2.2, ...light), THREE.SRGBColorSpace);
+    lists[name].push({ x: X - H, y: hAt(X, Y) - 0.1, z: H - Y, h: h + 0.1, r, turn: rnd * 6.283, color });
+  }
+  grown = new THREE.Group(); grown.name = "trees";
+  const parts = names.map((n) => plantTrees(species[n], lists[n])); parts.forEach((p, i) => { p.name = names[i]; }); grown.add(...parts);
+  grown.userData.update = (at) => parts.forEach((p) => p.userData.update(at));
+  console.log(`trees: ${names.map((n) => `${lists[n].length} ${n}`).join(", ")}`);
+  return grown;
+}
+
 async function loadTrees() {
   try {
     const res = await fetch("data/trees.json", { cache: "no-cache" });
     if (!res.ok) return [];
     const { t, fields } = await res.json();
     const F = fields.length, count = t.length / F;
+    const wish = new URLSearchParams(location.search).get("trees");   // ?trees=new: the trees from tree_workshop/ (a trial)
+    if (wish === "new") return [await grownTrees(t, F, count)];
     const crownGeo = crownGeometry(7), farGeo = crownGeometry(0);
     const trunkGeo = new THREE.CylinderGeometry(0.75, 1, 1, 7, 1, true).translate(0, 0.5, 0);
     const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, envMapIntensity: 0.35 });
@@ -1908,6 +1940,7 @@ function frame(now) {
   indoorLight(dt);
   adaptToHeight();
   if (undergrowth) undergrowth.userData.update();
+  if (grown) grown.userData.update(camera.position);
   sky.position.copy(camera.position); // the sky box travels with the eye, so high views stay inside it
   renderer.render(scene, camera);
   drawMini();
