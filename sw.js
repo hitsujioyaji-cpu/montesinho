@@ -1,10 +1,11 @@
 // Offline copy of the walk-through. Page and code: network first, cache when offline. Data, textures and
 // libraries: cache first (filled as they are used). A new build changes VERSION and drops the old cache.
 const VERSION = "202612221713";
-const CACHE = `walk-${VERSION}`;
+// Other apps live on the same address: name the cache after this app's folder and only delete its own old ones.
+const PREFIX = `walk-${new URL(self.registration.scope).pathname}-`, CACHE = PREFIX + VERSION;
 self.addEventListener("install", (e) => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
-  for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);
+  for (const k of await caches.keys()) if (k !== CACHE && (k.startsWith(PREFIX) || /^walk-[0-9]+$/.test(k))) await caches.delete(k);
   await self.clients.claim();
 })()));
 self.addEventListener("fetch", (e) => {
