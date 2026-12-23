@@ -1724,80 +1724,126 @@ async function loadTrees() {
     if (!res.ok) return [];
     const { t, fields } = await res.json();
     const F = fields.length, count = t.length / F;
-    const wish = new URLSearchParams(location.search).get("trees");   // ?trees=new: the trees from tree_workshop/ (a trial)
-    if (wish === "new") return [await grownTrees(t, F, count)];
-    const crownGeo = crownGeometry(7), farGeo = crownGeometry(0);
-    const trunkGeo = new THREE.CylinderGeometry(0.75, 1, 1, 7, 1, true).translate(0, 0.5, 0);
-    const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, envMapIntensity: 0.35 });
-    crownMat.onBeforeCompile = (sh) => {
-      // leafy clumps: object-space noise darkens pockets; lower parts of the crown sit in its own shade
-      sh.vertexShader = sh.vertexShader.replace("void main() {", "varying vec3 vOP;\nvoid main() {\n  vOP = position;");
-      sh.fragmentShader = sh.fragmentShader
-        .replace("void main() {", `varying vec3 vOP;\n${GLSL_NOISE}\nvoid main() {`)
-        .replace("#include <color_fragment>", `#include <color_fragment>
-  { // leaves: fine noise darkens gaps between them; towards the outline, gaps open up to the sky
-    float n = 0.55*vnoise(vOP.xz*9.0 + vOP.y*6.1) + 0.3*vnoise(vOP.zy*19.0 + 4.0) + 0.15*vnoise(vOP.xy*41.0);
-    float facing = abs(dot(normalize(vNormal), normalize(vViewPosition)));
-    if (n < 0.7 * smoothstep(0.6, 0.05, facing)) discard;
-    diffuseColor.rgb *= (0.3 + 1.3*n*n) * (0.55 + 0.45*smoothstep(-0.9, 0.7, vOP.y)); }`);
-    };
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x3a3229, roughness: 1 });
-    // tiles of 120 m, so the camera skips the ones out of view; full crowns only near the eye
-    const T = 120, NEAR = 170, nt = Math.ceil(SIZE / T), tiles = Array.from({ length: nt * nt }, () => []);
-    for (let i = 0; i < count; i++) {
-      const X = t[i * F], Y = t[i * F + 1];
-      tiles[Math.min(nt - 1, Math.floor(Y / T)) * nt + Math.min(nt - 1, Math.floor(X / T))].push(i);
+    if (STONE && wantGrown()) {
+      try { slowWatch = { t, F, count, ms: [] }; return [await grownTrees(t, F, count)]; }
+      catch (err) { console.warn("detailed trees not loaded, using the plain ones", err); grown = slowWatch = null; }
     }
-    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
-    const up = new THREE.Vector3(0, 1, 0), col = new THREE.Color(), hsl = {};
-    const out = [];
-    for (const ids of tiles) {
-      if (!ids.length) continue;
-      const crowns = new THREE.InstancedMesh(crownGeo, crownMat, ids.length);
-      const far = new THREE.InstancedMesh(farGeo, crownMat, ids.length);
-      const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, ids.length);
-      // instances sit relative to the tile's centre (the LOD measures its distance from there)
-      const cX = ids.reduce((a, i) => a + t[i * F], 0) / ids.length, cY = ids.reduce((a, i) => a + t[i * F + 1], 0) / ids.length;
-      const cz = hAt(cX, cY), c = new THREE.Vector3(cX - H, cz, H - cY);
-      ids.forEach((i, n) => {
-        const [X, Y, h, r, R, G, B] = t.slice(i * F, i * F + 7);
-        const rnd = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
-        const z = hAt(X, Y) - 0.3;
-        // chestnuts and oaks: round crowns from about a quarter of the height up, top at the LiDAR height
-        const half = Math.max(0.8, (h - Math.max(1.5, h * (0.2 + 0.1 * rnd))) / 2, 0.8 * r);
-        const cy = Math.max(h - half, 1.4 + 0.75 * half);
-        const bottom = cy - half;
-        q.setFromAxisAngle(up, rnd * 6.283);
-        m.compose(p.set(X - H, z + cy, H - Y).sub(c), q, s.set(r * (0.92 + 0.16 * rnd), half, r * (1.08 - 0.16 * rnd)));
-        crowns.setMatrixAt(n, m);
-        far.setMatrixAt(n, m);
-        // the photo's colour of this crown, brightened: the photo has it in partial shade
-        col.setRGB(R / 255, G / 255, B / 255, THREE.SRGBColorSpace);
-        col.getHSL(hsl, THREE.SRGBColorSpace);
-        col.setHSL(THREE.MathUtils.clamp(hsl.h, 0.2, 0.3) + 0.02 * rnd, THREE.MathUtils.clamp(hsl.s, 0.3, 0.5), THREE.MathUtils.clamp(hsl.l * 1.7, 0.17, 0.3), THREE.SRGBColorSpace);
-        crowns.setColorAt(n, col);
-        far.setColorAt(n, col);
-        const tr = 0.07 + 0.014 * h;
-        m.compose(p.set(X - H, z, H - Y).sub(c), q, s.set(tr, bottom + half * 0.6, tr));
-        trunks.setMatrixAt(n, m);
-      });
-      for (const im of [crowns, far, trunks]) {
-        im.castShadow = im.receiveShadow = true;
-        im.computeBoundingSphere();
-      }
-      const lod = new THREE.LOD();
-      lod.addLevel(crowns, 0);
-      lod.addLevel(far, NEAR);
-      lod.position.copy(c);
-      trunks.position.copy(c);
-      out.push(lod, trunks);
-    }
-    console.log(`trees: ${count}`);
-    return out;
+    return plainTrees(t, F, count);
   } catch (err) {
     console.warn("trees not loaded", err);
     return [];
   }
+}
+// The trees from tree_workshop/ are for PCs and tablets (iPad); phones and slow machines get the plain round ones, without
+// downloading the others. ?trees=new or ?trees=old overrules this.
+let slowWatch = null;
+function wantGrown() {
+  const wish = new URLSearchParams(location.search).get("trees");
+  if (wish === "new" || wish === "old") return wish === "new";
+  let slow = null; try { slow = localStorage.getItem("montesinho-trees"); } catch (e) { /* storage blocked */ }
+  if (slow && Date.now() - slow < 30 * 864e5) return false;             // this machine was too slow for them within the last month
+  if (navigator.deviceMemory < 4 || navigator.connection?.saveData) return false;
+  if (!matchMedia("(pointer: coarse)").matches) return !(navigator.hardwareConcurrency < 4);
+  if (Math.min(screen.width, screen.height) < 700) return false;        // a phone
+  // A tablet that runs out of memory reloads the page without a word: leave a mark while trying, and if it is still there next time, stop.
+  try {
+    if (localStorage.getItem("montesinho-trees-try")) { localStorage.removeItem("montesinho-trees-try"); localStorage.setItem("montesinho-trees", Date.now()); return false; }
+    localStorage.setItem("montesinho-trees-try", "1");
+    const clear = () => localStorage.removeItem("montesinho-trees-try");
+    addEventListener("pagehide", clear); document.addEventListener("visibilitychange", () => document.hidden && clear());
+    setTimeout(clear, 120000);
+  } catch (e) { /* storage blocked */ }
+  return true;
+}
+// If the first seconds of real use run below about 24 frames a second, change to the plain trees and remember it.
+function watchSpeed(ms) {
+  const w = slowWatch;
+  if (document.hidden || mode === "intro" || ms > 500) { w.ms.length = 0; return; }   // long gaps: the window is covered, not slow
+  w.ms.push(ms);
+  const n = w.ms.length;
+  if (n < 12 || n < 90 && w.ms.reduce((a, b) => a + b, 0) < 3000) return;     // 90 frames or 3 seconds, whichever comes first
+  const v = w.ms.slice(Math.floor(n / 3)).sort((a, b) => a - b), mid = v[v.length >> 1];   // the first frames are still compiling and uploading
+  w.ms.length = 0;
+  if (mid < 42) { if ((w.good = (w.good || 0) + 1) >= 8) slowWatch = null; w.bad = 0; return; }
+  if ((w.bad = (w.bad || 0) + 1) < 2) return;                                 // slow twice in a row
+  slowWatch = null;
+  if (new URLSearchParams(location.search).get("trees") === "new") return;
+  console.log(`trees: ${Math.round(mid)} ms a frame, changing to the plain trees`);
+  try { localStorage.setItem("montesinho-trees", Date.now()); } catch (e) { /* storage blocked */ }
+  scene.remove(grown); grown.children.forEach((g) => g.userData.dispose());
+  grown.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.map?.dispose(); o.material.normalMap?.dispose(); o.material.dispose(); o.customDepthMaterial?.dispose(); } });
+  grown = null;
+  scene.add(...plainTrees(w.t, w.F, w.count));
+}
+function plainTrees(t, F, count) {
+  const crownGeo = crownGeometry(7), farGeo = crownGeometry(0);
+  const trunkGeo = new THREE.CylinderGeometry(0.75, 1, 1, 7, 1, true).translate(0, 0.5, 0);
+  const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, envMapIntensity: 0.35 });
+  crownMat.onBeforeCompile = (sh) => {
+    // leafy clumps: object-space noise darkens pockets; lower parts of the crown sit in its own shade
+    sh.vertexShader = sh.vertexShader.replace("void main() {", "varying vec3 vOP;\nvoid main() {\n  vOP = position;");
+    sh.fragmentShader = sh.fragmentShader
+      .replace("void main() {", `varying vec3 vOP;\n${GLSL_NOISE}\nvoid main() {`)
+      .replace("#include <color_fragment>", `#include <color_fragment>
+  { // leaves: fine noise darkens gaps between them; towards the outline, gaps open up to the sky
+  float n = 0.55*vnoise(vOP.xz*9.0 + vOP.y*6.1) + 0.3*vnoise(vOP.zy*19.0 + 4.0) + 0.15*vnoise(vOP.xy*41.0);
+  float facing = abs(dot(normalize(vNormal), normalize(vViewPosition)));
+  if (n < 0.7 * smoothstep(0.6, 0.05, facing)) discard;
+  diffuseColor.rgb *= (0.3 + 1.3*n*n) * (0.55 + 0.45*smoothstep(-0.9, 0.7, vOP.y)); }`);
+  };
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x3a3229, roughness: 1 });
+  // tiles of 120 m, so the camera skips the ones out of view; full crowns only near the eye
+  const T = 120, NEAR = 170, nt = Math.ceil(SIZE / T), tiles = Array.from({ length: nt * nt }, () => []);
+  for (let i = 0; i < count; i++) {
+    const X = t[i * F], Y = t[i * F + 1];
+    tiles[Math.min(nt - 1, Math.floor(Y / T)) * nt + Math.min(nt - 1, Math.floor(X / T))].push(i);
+  }
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0), col = new THREE.Color(), hsl = {};
+  const out = [];
+  for (const ids of tiles) {
+    if (!ids.length) continue;
+    const crowns = new THREE.InstancedMesh(crownGeo, crownMat, ids.length);
+    const far = new THREE.InstancedMesh(farGeo, crownMat, ids.length);
+    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, ids.length);
+    // instances sit relative to the tile's centre (the LOD measures its distance from there)
+    const cX = ids.reduce((a, i) => a + t[i * F], 0) / ids.length, cY = ids.reduce((a, i) => a + t[i * F + 1], 0) / ids.length;
+    const cz = hAt(cX, cY), c = new THREE.Vector3(cX - H, cz, H - cY);
+    ids.forEach((i, n) => {
+      const [X, Y, h, r, R, G, B] = t.slice(i * F, i * F + 7);
+      const rnd = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
+      const z = hAt(X, Y) - 0.3;
+      // chestnuts and oaks: round crowns from about a quarter of the height up, top at the LiDAR height
+      const half = Math.max(0.8, (h - Math.max(1.5, h * (0.2 + 0.1 * rnd))) / 2, 0.8 * r);
+      const cy = Math.max(h - half, 1.4 + 0.75 * half);
+      const bottom = cy - half;
+      q.setFromAxisAngle(up, rnd * 6.283);
+      m.compose(p.set(X - H, z + cy, H - Y).sub(c), q, s.set(r * (0.92 + 0.16 * rnd), half, r * (1.08 - 0.16 * rnd)));
+      crowns.setMatrixAt(n, m);
+      far.setMatrixAt(n, m);
+      // the photo's colour of this crown, brightened: the photo has it in partial shade
+      col.setRGB(R / 255, G / 255, B / 255, THREE.SRGBColorSpace);
+      col.getHSL(hsl, THREE.SRGBColorSpace);
+      col.setHSL(THREE.MathUtils.clamp(hsl.h, 0.2, 0.3) + 0.02 * rnd, THREE.MathUtils.clamp(hsl.s, 0.3, 0.5), THREE.MathUtils.clamp(hsl.l * 1.7, 0.17, 0.3), THREE.SRGBColorSpace);
+      crowns.setColorAt(n, col);
+      far.setColorAt(n, col);
+      const tr = 0.07 + 0.014 * h;
+      m.compose(p.set(X - H, z, H - Y).sub(c), q, s.set(tr, bottom + half * 0.6, tr));
+      trunks.setMatrixAt(n, m);
+    });
+    for (const im of [crowns, far, trunks]) {
+      im.castShadow = im.receiveShadow = true;
+      im.computeBoundingSphere();
+    }
+    const lod = new THREE.LOD();
+    lod.addLevel(crowns, 0);
+    lod.addLevel(far, NEAR);
+    lod.position.copy(c);
+    trunks.position.copy(c);
+    out.push(lod, trunks);
+  }
+  console.log(`trees: ${count}`);
+  return out;
 }
 
 async function loadWalls() {
@@ -1930,6 +1976,7 @@ const WARM = new THREE.Color(1.0, 0.93, 0.82), WARM2 = new THREE.Color(0.62, 0.5
 
 let undergrowth = null;
 function frame(now) {
+  if (slowWatch) watchSpeed(now - clock.last);
   const dt = Math.min(0.05, (now - clock.last) / 1000);
   clock.last = now;
   clock.uni.value = now / 1000;
