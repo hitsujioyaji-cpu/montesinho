@@ -1,7 +1,6 @@
 {
  "name": "Montesinho Village Walk",
  "short_name": "Montesinho",
- "id": "./",
  "start_url": "./",
  "scope": "./",
  "display": "standalone",
