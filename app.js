@@ -1737,17 +1737,18 @@ async function loadTrees() {
 // The trees from tree_workshop/ are for PCs and tablets (iPad); phones and slow machines get the plain round ones, without
 // downloading the others. ?trees=new or ?trees=old overrules this.
 let slowWatch = null;
+const SLOW_KEY = "montesinho-trees-slow";   // the older "montesinho-trees" could be set by a window that was only in the background
 function wantGrown() {
   const wish = new URLSearchParams(location.search).get("trees");
   if (wish === "new" || wish === "old") return wish === "new";
-  let slow = null; try { slow = localStorage.getItem("montesinho-trees"); } catch (e) { /* storage blocked */ }
+  let slow = null; try { slow = localStorage.getItem(SLOW_KEY); } catch (e) { /* storage blocked */ }
   if (slow && Date.now() - slow < 30 * 864e5) return false;             // this machine was too slow for them within the last month
   if (navigator.deviceMemory < 4 || navigator.connection?.saveData) return false;
   if (!matchMedia("(pointer: coarse)").matches) return !(navigator.hardwareConcurrency < 4);
   if (Math.min(screen.width, screen.height) < 700) return false;        // a phone
   // A tablet that runs out of memory reloads the page without a word: leave a mark while trying, and if it is still there next time, stop.
   try {
-    if (localStorage.getItem("montesinho-trees-try")) { localStorage.removeItem("montesinho-trees-try"); localStorage.setItem("montesinho-trees", Date.now()); return false; }
+    if (localStorage.getItem("montesinho-trees-try")) { localStorage.removeItem("montesinho-trees-try"); localStorage.setItem(SLOW_KEY, Date.now()); return false; }
     localStorage.setItem("montesinho-trees-try", "1");
     const clear = () => localStorage.removeItem("montesinho-trees-try");
     addEventListener("pagehide", clear); document.addEventListener("visibilitychange", () => document.hidden && clear());
@@ -1755,25 +1756,34 @@ function wantGrown() {
   } catch (e) { /* storage blocked */ }
   return true;
 }
-// If the first seconds of real use run below about 24 frames a second, change to the plain trees and remember it.
+// If the first seconds of real use run below about 24 frames a second, change to the plain trees. Remember it only if that really helped:
+// if the plain trees are just as slow, something else was the cause, and the next visit tries the detailed ones again.
 function watchSpeed(ms) {
   const w = slowWatch;
-  if (document.hidden || mode === "intro" || ms > 500) { w.ms.length = 0; return; }   // long gaps: the window is covered, not slow
+  if (document.hidden || !document.hasFocus() || mode === "intro" || ms > 500) { w.ms.length = 0; return; }   // browsers slow down windows in the background: that says nothing about the machine
   w.ms.push(ms);
   const n = w.ms.length;
   if (n < 12 || n < 90 && w.ms.reduce((a, b) => a + b, 0) < 3000) return;     // 90 frames or 3 seconds, whichever comes first
   const v = w.ms.slice(Math.floor(n / 3)).sort((a, b) => a - b), mid = v[v.length >> 1];   // the first frames are still compiling and uploading
   w.ms.length = 0;
+  if (w.before) {                                                             // already on the plain trees: did it help?
+    if (!w.settled) { w.settled = true; return; }                             // the first round is still compiling and uploading
+    slowWatch = null;
+    const helped = mid < 0.7 * w.before;
+    console.log(`trees: plain ones ${Math.round(mid)} ms a frame, ${helped ? "keeping them" : "no faster, so the detailed ones come back next time"}`);
+    if (helped) try { localStorage.setItem(SLOW_KEY, Date.now()); } catch (e) { /* storage blocked */ }
+    return;
+  }
   if (mid < 42) { if ((w.good = (w.good || 0) + 1) >= 8) slowWatch = null; w.bad = 0; return; }
   if ((w.bad = (w.bad || 0) + 1) < 2) return;                                 // slow twice in a row
   slowWatch = null;
   if (new URLSearchParams(location.search).get("trees") === "new") return;
   console.log(`trees: ${Math.round(mid)} ms a frame, changing to the plain trees`);
-  try { localStorage.setItem("montesinho-trees", Date.now()); } catch (e) { /* storage blocked */ }
   scene.remove(grown); grown.children.forEach((g) => g.userData.dispose());
   grown.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.map?.dispose(); o.material.normalMap?.dispose(); o.material.dispose(); o.customDepthMaterial?.dispose(); } });
   grown = null;
   scene.add(...plainTrees(w.t, w.F, w.count));
+  slowWatch = { before: mid, ms: [] };
 }
 function plainTrees(t, F, count) {
   const crownGeo = crownGeometry(7), farGeo = crownGeometry(0);
